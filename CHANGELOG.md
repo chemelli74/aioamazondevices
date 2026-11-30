@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.0.4 (2026-11-30)
+
+### Bug fixes
+
+- Only redact name where it is known to be sensitive ([`eeb2463`](https://github.com/chemelli74/aioamazondevices/commit/eeb246307b695bcef737c29c3b7a3182deba4220))
+
+
 ## v18.0.3 (2026-11-30)
 
 ### Bug fixes
