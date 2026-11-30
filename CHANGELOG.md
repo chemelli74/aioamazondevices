@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.0.3 (2026-11-30)
+
+### Bug fixes
+
+- Additional redaction fields ([`cda1b7f`](https://github.com/chemelli74/aioamazondevices/commit/cda1b7ff6ff25516b4aeb93f0bb5ffee4ab0c380))
+
+
 ## v18.0.2 (2026-11-25)
 
 ### Bug fixes
