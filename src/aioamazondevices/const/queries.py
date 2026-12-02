@@ -71,7 +71,6 @@ fragment EndpointFeatures on Endpoint {
         timeOfLastChange
       }
       ... on TemperatureSensor {
-        name
         value {
           value
           scale
@@ -308,39 +307,29 @@ fragment EndpointState on Endpoint {
     name
     instance
     properties {
+      name
+      error { type message }
       ... on Illuminance {
-        name
-        error { type message }
         illuminanceValue { value }
         timeOfSample
       }
       ... on Reachability {
-        name
-        error { type message }
         reachabilityStatusValue
         timeOfSample
       }
       ... on DetectionState {
-        name
-        error { type message }
         detectionStateValue
         timeOfSample
       }
       ... on HvacCoolerStage {
-        name
-        error { type message }
         coolerStageValue { value }
         timeOfSample
       }
       ... on HvacPrimaryHeaterStage {
-        name
-        error { type message }
         primaryHeaterStageValue { value }
         timeOfSample
       }
       ... on HvacFanStage {
-        name
-        error { type message }
         fanStageValue { value }
         timeOfSample
       }
