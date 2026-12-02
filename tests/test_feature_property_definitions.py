@@ -5,7 +5,7 @@
 
 import pytest
 
-from aioamazondevices.const.devices import DEVICE_TYPE_AQM
+from aioamazondevices.const.devices import DEVICE_TYPE_AQM, DEVICE_TYPE_THERMOSTAT
 from aioamazondevices.const.sensors import SENSOR_TEMPLATES
 from aioamazondevices.implementation import feature_property_definitions
 from aioamazondevices.implementation.feature_property_definitions import (
@@ -40,6 +40,18 @@ from aioamazondevices.implementation.feature_property_definitions import (
                 {"sensor_key_override": "Humidity", "scale": "%"},
             ),
             id="specific-keyed-by-override-name",
+        ),
+        pytest.param(
+            DEVICE_TYPE_THERMOSTAT,
+            "thermostat",
+            "",
+            "targetSetpoint",
+            FeaturePropertyDefinition(
+                "targetSetpoint",
+                SENSOR_TEMPLATES["thermostat"]["targetSetpoint"],
+                {},
+            ),
+            id="specific-without-instance-keyed-by-property",
         ),
     ],
 )
@@ -87,14 +99,16 @@ def test_specific_sensor_without_name_uses_fallback(
 @pytest.mark.parametrize(
     ("device_type", "feature_name", "instance", "property_name"),
     [
-        # feature without a template
-        ("ANYTYPE", "power", "", "powerState"),
-        # property without a template
-        ("ANYTYPE", "motionSensor", "", "sensitivity"),
-        # specific feature on a device type that does not enable it
-        ("ANYTYPE", "range", "4", "rangeValue"),
-        # specific feature on an instance that is not enabled
-        (DEVICE_TYPE_AQM, "range", "99", "rangeValue"),
+        pytest.param("ANYTYPE", "power", "", "powerState", id="feature-untemplated"),
+        pytest.param(
+            "ANYTYPE", "motionSensor", "", "sensitivity", id="property-untemplated"
+        ),
+        pytest.param(
+            "ANYTYPE", "range", "4", "rangeValue", id="device-type-not-enabled"
+        ),
+        pytest.param(
+            DEVICE_TYPE_AQM, "range", "99", "rangeValue", id="instance-not-enabled"
+        ),
     ],
 )
 def test_untemplated_property_has_no_definition(

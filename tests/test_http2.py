@@ -32,7 +32,6 @@ from aioamazondevices.implementation.http2 import (
     AmazonHTTP2Client,
     AvsDirectiveStreamParser,
     _extract_rendering_updates,
-    _is_notification_change_duplicate,
     _process_rendering_update,
     _TaskAction,
 )
@@ -204,22 +203,6 @@ def test_extract_rendering_updates(
 
 
 @pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
-        pytest.param({"notificationVersion": 3}, False, id="odd"),
-        pytest.param({"notificationVersion": 4}, True, id="even"),
-        pytest.param({}, False, id="missing"),
-        pytest.param({"notificationVersion": "4"}, False, id="not-an-int"),
-    ],
-)
-def test_is_notification_change_duplicate(
-    payload: dict[str, Any], expected: bool
-) -> None:
-    """Even notification versions are duplicates."""
-    assert _is_notification_change_duplicate(payload) is expected
-
-
-@pytest.mark.parametrize(
     ("rendering_update", "message"),
     [
         pytest.param("update", "Malformed rendering update node", id="not-a-dict"),
@@ -236,22 +219,28 @@ def test_is_notification_change_duplicate(
             "PUSH_SOMETHING_NEW",
             id="unknown-type",
         ),
-        pytest.param(
-            _update(
-                AmazonPushMessage.NotificationChange.value,
-                {"notificationVersion": 2},
-            ),
-            "",
-            id="duplicate-notification",
-        ),
     ],
 )
 def test_process_rendering_update_rejects(
     caplog: pytest.LogCaptureFixture, rendering_update: object, message: str
 ) -> None:
-    """Malformed, unknown and duplicate updates are dropped."""
+    """Malformed and unknown updates are dropped."""
     assert _process_rendering_update(rendering_update) is None
     assert message in caplog.text
+
+
+def test_process_rendering_update_scrubs_logged_payload(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Sensitive fields in logged push messages are redacted."""
+    update = _update(
+        resource_id="PUSH_SOMETHING_NEW",
+        payload={**VOLUME_PAYLOAD, "user_id": "secret_user_id"},
+    )
+
+    assert _process_rendering_update(update) is None
+    assert "[REDACTED]" in caplog.text
+    assert "secret_user_id" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -380,7 +369,7 @@ async def test_check_avs_site_correct_site(
 async def test_check_avs_site_updates_site(
     client: AmazonHTTP2Client, avs_server: AvsServer
 ) -> None:
-    """A response naming another endpoint switches to that site."""
+    """A response naming another endpoint switches to that site for later requests."""
     avs_server.events = httpx.Response(
         HTTPStatus.OK,
         headers={"content-type": MULTIPART},
@@ -391,8 +380,14 @@ async def test_check_avs_site_updates_site(
 
     with pytest.raises(UpdatedAVSSite):
         await client._check_avs_site()
+    avs_server.events = httpx.Response(HTTPStatus.NO_CONTENT)
+    await client._check_avs_site()
 
     assert client._avs_directive_site == NEW_AVS_SITE
+    assert [str(request.url) for request in avs_server.requests] == [
+        f"{AVS_SITE}/v{HTTP2_DIRECTIVES_VERSION}/events",
+        f"{NEW_AVS_SITE}/v{HTTP2_DIRECTIVES_VERSION}/events",
+    ]
 
 
 @pytest.mark.anyio
@@ -485,6 +480,60 @@ async def test_stream_subscriber_error_is_logged(
     ]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(CannotConnect("Connection error during POST"), id="connect"),
+        pytest.param(
+            CannotRetrieveData("Request failed: Service Unavailable"), id="retrieve"
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_stream_subscriber_amazon_error_is_logged_without_traceback(
+    client: AmazonHTTP2Client,
+    avs_server: AvsServer,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """An expected library error is a one-line warning, not a traceback."""
+    on_push_event = AsyncMock(side_effect=[error, None])
+    client.on_push_event.append(on_push_event)
+    client.on_push_event.freeze()
+    avs_server.set_stream(_stream(_multipart(_part(_directive(_update(), _update())))))
+
+    await client._stream_and_process()
+
+    [record] = [r for r in caplog.records if "push event" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert record.exc_info is None
+    assert record.getMessage() == (
+        f"Error processing push event type <PUSH_VOLUME_CHANGE>: {error}"
+    )
+    assert on_push_event.await_args_list == [
+        call(AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD),
+        call(AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD),
+    ]
+
+
+@pytest.mark.anyio
+async def test_stream_subscriber_cancellation_is_raised(
+    client: AmazonHTTP2Client, avs_server: AvsServer
+) -> None:
+    """A cancelled subscriber stops the stream instead of being logged."""
+    on_push_event = AsyncMock(side_effect=asyncio.CancelledError)
+    client.on_push_event.append(on_push_event)
+    client.on_push_event.freeze()
+    avs_server.set_stream(_stream(_multipart(_part(_directive(_update(), _update())))))
+
+    with pytest.raises(asyncio.CancelledError):
+        await client._stream_and_process()
+
+    on_push_event.assert_awaited_once_with(
+        AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD
+    )
+
+
 @pytest.mark.anyio
 async def test_stream_stops_reading_once_stopped(
     client: AmazonHTTP2Client, avs_server: AvsServer
@@ -550,6 +599,28 @@ async def test_stream_buffer_overflow_forces_reconnect(
         await client._stream_and_process()
 
     assert not client._connected_event.is_set()
+
+
+@pytest.mark.anyio
+async def test_reconnected_is_only_sent_after_first_connect(
+    client: AmazonHTTP2Client,
+) -> None:
+    """Opening the stream for the first time is a connect, not a reconnect."""
+    on_connected = AsyncMock()
+    client.on_connected.append(on_connected)
+    client.on_connected.freeze()
+    on_reconnected = AsyncMock()
+    client.on_reconnected.append(on_reconnected)
+    client.on_reconnected.freeze()
+
+    await client._stream_and_process()
+    on_connected.assert_awaited_once_with()
+    on_reconnected.assert_not_awaited()
+
+    await client._stream_and_process()
+    await client._stream_and_process()
+    on_connected.assert_awaited_once_with()
+    assert on_reconnected.await_args_list == [call(), call()]
 
 
 @pytest.mark.anyio
@@ -777,6 +848,23 @@ async def test_orchestrate_backs_off_between_reconnects(
 
 
 @pytest.mark.anyio
+async def test_restarted_processing_is_not_a_reconnect(
+    client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop and start of processing resets the first connect."""
+    client._has_connected = True
+
+    async def run_tasks(_delay: float) -> _TaskAction:
+        client._stop_event.set()
+        return _TaskAction.RECONNECT_IMMEDIATE
+
+    monkeypatch.setattr(client, "_run_tasks", run_tasks)
+    await client._orchestrate_tasks()
+
+    assert not client._has_connected
+
+
+@pytest.mark.anyio
 async def test_orchestrate_stops_during_backoff(
     client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -845,6 +933,15 @@ async def test_start_and_stop_processing(
     on_push_event.assert_awaited_once_with(
         AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD
     )
+
+
+@pytest.mark.anyio
+async def test_stop_without_processing(client: AmazonHTTP2Client) -> None:
+    """Stopping before processing was started only sets the stop event."""
+    await client.stop_processing()
+
+    assert client._run_task is None
+    assert client._stop_event.is_set()
 
 
 @pytest.mark.anyio
