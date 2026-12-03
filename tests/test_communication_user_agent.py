@@ -9,6 +9,7 @@ from http import HTTPMethod
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from yarl import URL
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.http import REQUEST_AGENT
@@ -21,7 +22,9 @@ PREFERENCES_PATH = "/devicesTypes/{type}/deviceId/{serial}/preferences"
 
 @pytest.mark.anyio
 async def test_communications_use_app_agent_and_other_requests_keep_browser(
-    api: AmazonEchoApi, make_device: Callable[..., AmazonDevice]
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Communications requests use the app agent, other requests the browser one."""
     received: list[tuple[str, str, object]] = []
@@ -67,6 +70,17 @@ async def test_communications_use_app_agent_and_other_requests_keep_browser(
     device = make_device(TEST_SERIAL_1)
     handler = api._communication_handler
     async with TestServer(app) as server:
+        validate = api._http_wrapper._validate_request_url
+        origin = server.make_url("/").origin()
+
+        def validate_test_url(url: URL) -> URL:
+            if url.origin() == origin:
+                return url
+            return validate(url)
+
+        monkeypatch.setattr(
+            api._http_wrapper, "_validate_request_url", validate_test_url
+        )
         handler._communication_site = server.make_url("/")
         assert await handler.get_communication_preferences([device]) == {
             TEST_SERIAL_1: {"communications": "ON"}

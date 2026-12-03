@@ -7,12 +7,12 @@ import asyncio
 import base64
 import secrets
 from http import HTTPMethod, HTTPStatus
-from http.cookies import Morsel, SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from typing import Any, cast
 
 import orjson
 from aiohttp import (
-    ClientConnectionError,
+    ClientError,
     ClientResponse,
     ClientSession,
     ContentTypeError,
@@ -47,8 +47,56 @@ from .exceptions import (
     CannotConnect,
     CannotRetrieveData,
 )
+from .security import (
+    ALEXA_API_HOSTS,
+    ALEXA_HOSTS,
+    AMAZON_API_HOSTS,
+    COMMUNICATION_HOSTS,
+    COOKIE_DOMAINS,
+    RETAIL_HOSTS,
+    validate_cookie_domain,
+    validate_https_url,
+)
 from .structures import AmazonSaveDataConfig
-from .utils import _LOGGER, scrub_fields
+from .utils import _LOGGER
+
+_MAX_REDIRECTS = 10
+_REDIRECT_STATUSES = frozenset(
+    {
+        HTTPStatus.MOVED_PERMANENTLY,
+        HTTPStatus.FOUND,
+        HTTPStatus.SEE_OTHER,
+        HTTPStatus.TEMPORARY_REDIRECT,
+        HTTPStatus.PERMANENT_REDIRECT,
+    }
+)
+_RETRY_STATUSES = frozenset(
+    {
+        HTTPStatus.TOO_MANY_REQUESTS,
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+    }
+)
+_REQUEST_HOSTS = (
+    RETAIL_HOSTS
+    | ALEXA_HOSTS
+    | AMAZON_API_HOSTS
+    | ALEXA_API_HOSTS
+    | COMMUNICATION_HOSTS
+)
+_UNSUPPORTED_HEADERS = frozenset(
+    {"host", "cookie", "proxy-authorization", "content-length", "transfer-encoding"}
+)
+_SAFE_SESSION_REDIRECT_HEADERS = frozenset(
+    {
+        "user-agent",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "accept-charset",
+        "connection",
+    }
+)
 
 
 class AmazonSessionStateData:
@@ -112,6 +160,10 @@ class AmazonSessionStateData:
         """Return login password."""
         return self._login_password
 
+    def clear_login_password(self) -> None:
+        """Release the stored password reference after an interactive attempt."""
+        self._login_password = ""
+
     @property
     def login_stored_data(self) -> dict[str, Any]:
         """Return login stored data."""
@@ -134,8 +186,10 @@ class AmazonSessionStateData:
 
     def country_specific_data(self, login_site: str) -> None:
         """Set country specific data."""
-        # Force lower case
-        domain = login_site.replace("https://www.amazon.", "").lower()
+        site = validate_https_url(
+            login_site, allowed_hosts=RETAIL_HOSTS, origin_only=True
+        )
+        domain = (site.raw_host or "").removeprefix("www.amazon.")
         country_code = domain.split(".")[-1] if domain != "com" else "us"
 
         lang_object = Language.make(territory=country_code.upper())
@@ -169,6 +223,7 @@ class AmazonHttpWrapper:
         self._save_data = save_data
 
         self._csrf_cookie: str | None = None
+        self._csrf_origin: URL | None = None
         self._cookies: dict[str, str] = self._build_init_cookies()
 
     @property
@@ -178,19 +233,13 @@ class AmazonHttpWrapper:
 
     def _load_website_cookies(self, language: str) -> dict[str, str]:
         """Get website cookies, only called once logged in."""
-        website_cookies: dict[str, Any] = self._session_state_data.login_stored_data[
-            "website_cookies"
-        ]
-        website_cookies.update(
-            {
-                "session-token": self._session_state_data.login_stored_data[
-                    "store_authentication_cookie"
-                ]["cookie"]
-            }
-        )
-        website_cookies.update({"lc-acbit": language})
-
-        return website_cookies
+        stored = self._session_state_data.login_stored_data
+        website_cookies = stored.get("website_cookies")
+        store_auth = stored.get("store_authentication_cookie")
+        token = store_auth.get("cookie") if isinstance(store_auth, dict) else None
+        if not isinstance(website_cookies, dict) or not isinstance(token, str):
+            raise CannotAuthenticate("Invalid stored Amazon cookies")
+        return {**website_cookies, "session-token": token, "lc-acbit": language}
 
     def _build_init_cookies(self) -> dict[str, str]:
         """Build initial cookies to prevent captcha in most cases."""
@@ -212,22 +261,21 @@ class AmazonHttpWrapper:
 
         return {"amzn-app-id": AMAZON_APP_ID, "frc": frc, "map-md": map_md}
 
-    async def _ignore_ap_signin_error(self, response: ClientResponse) -> bool:
-        """Return true if error is due to signin endpoint."""
-        # Endpoint URI_SIGNIN replies with error 404
-        # but reports the needed parameters anyway
-        if history := response.history:
-            return (
-                response.status == HTTPStatus.NOT_FOUND
-                and URI_SIGNIN in history[0].request_info.url.path
-            )
-        return False
+    async def _ignore_ap_signin_error(
+        self, response: ClientResponse, initial_url: URL, *, redirected: bool
+    ) -> bool:
+        """Return true for the expected sign-in redirect to a missing page."""
+        return (
+            redirected
+            and response.status == HTTPStatus.NOT_FOUND
+            and initial_url.path == f"/{URI_SIGNIN}"
+        )
 
     async def _ignore_capabilities_error(self, response: ClientResponse) -> bool:
         """Return true if error is due to capabilities endpoint."""
         # Endpoint SELF Capabilities replies with error 204
         return (
-            URI_CAPABILITIES in response.url.path
+            response.url.path == f"/{URI_CAPABILITIES}"
             and response.status == HTTPStatus.NO_CONTENT
         )
 
@@ -239,7 +287,10 @@ class AmazonHttpWrapper:
         if error == HTTP_ERROR_299:
             return "Miscellaneous Persistent Warning"
 
-        return HTTPStatus(error).phrase
+        try:
+            return HTTPStatus(error).phrase
+        except ValueError:
+            return "Unknown HTTP status"
 
     async def refresh_data(self, data_type: str) -> tuple[bool, dict[str, Any]]:
         """Refresh data."""
@@ -289,6 +340,202 @@ class AmazonHttpWrapper:
         _LOGGER.debug("Unexpected refresh data response")
         return False, {}
 
+    @staticmethod
+    def _validate_request_url(url: URL) -> URL:
+        """Validate the common HTTP transport destination set."""
+        return validate_https_url(url, allowed_hosts=_REQUEST_HOSTS)
+
+    def _request_headers(
+        self, extended_headers: dict[str, str] | None
+    ) -> dict[str, str]:
+        headers = DEFAULT_HEADERS.copy()
+        headers.update(
+            {
+                "User-Agent": REQUEST_AGENT["Browser"],
+                "Accept-Language": self._session_state_data.language,
+                "x-amzn-client": "github.com/chemelli74/aioamazondevices",
+                "x-amzn-build-version": __version__,
+            }
+        )
+        if extended_headers:
+            headers.update(extended_headers)
+        if any(
+            key.lower() in _UNSUPPORTED_HEADERS
+            for key in (*self._session.headers, *headers)
+        ):
+            raise CannotConnect("Unsupported Amazon request header")
+        return headers
+
+    async def _prepare_cookies(self) -> None:
+        cookies = (
+            self._load_website_cookies(self._session_state_data.language)
+            if self._session_state_data.login_stored_data
+            else self._cookies
+        )
+        await self.set_cookies(
+            cookies,
+            URL.build(
+                scheme="https", host=f".amazon.{self._session_state_data.domain}"
+            ),
+        )
+        if self._session_state_data.domain != "com":
+            await self.set_cookies(
+                cookies, URL.build(scheme="https", host=".amazon.com")
+            )
+
+    def _redirect_target(self, url: URL, location: str | None) -> URL:
+        target = None
+        if location:
+            try:
+                target = self._validate_request_url(url.join(URL(location)))
+            except ValueError:
+                target = None
+        if target is None:
+            raise CannotConnect("Invalid Amazon redirect")
+        return target
+
+    @staticmethod
+    def _redirect_method(method: str, status: int) -> str:
+        if (status == HTTPStatus.SEE_OTHER and method != HTTPMethod.HEAD) or (
+            status in {HTTPStatus.MOVED_PERMANENTLY, HTTPStatus.FOUND}
+            and method == HTTPMethod.POST
+        ):
+            return HTTPMethod.GET
+        return method
+
+    async def _request_with_redirects(
+        self,
+        method: str,
+        url: URL,
+        data: dict[str, Any] | list[dict[str, Any]] | bytes | None,
+        headers: dict[str, str],
+        *,
+        has_extended_headers: bool,
+    ) -> tuple[ClientResponse, bool]:
+        """Follow only validated redirects, never replay a body across origins."""
+        hop = 0
+        while True:
+            request_headers = headers.copy()
+            if self._csrf_cookie and self._csrf_origin == url.origin():
+                request_headers[CSRF_COOKIE] = self._csrf_cookie
+            response = await self._session.request(
+                method,
+                url,
+                data=data,
+                headers=request_headers,
+                allow_redirects=False,
+                raise_for_status=False,
+            )
+            if response.status not in _REDIRECT_STATUSES:
+                return response, hop > 0
+
+            try:
+                if hop == _MAX_REDIRECTS:
+                    raise CannotConnect("Too many Amazon redirects")
+                target = self._redirect_target(url, response.headers.get("Location"))
+                next_method = self._redirect_method(method, response.status)
+                if next_method != method:
+                    data = None
+                    headers = {
+                        key: value
+                        for key, value in headers.items()
+                        if key.lower()
+                        not in {"content-type", "content-length", "transfer-encoding"}
+                    }
+                if target.origin() != url.origin():
+                    if (
+                        url.raw_host in ALEXA_HOSTS
+                        and target.raw_host in RETAIL_HOSTS
+                        and target.path == f"/{URI_SIGNIN}"
+                    ):
+                        raise CannotAuthenticate("Amazon authentication required")
+                    # Only retail navigation can cross origins. Never forward a body,
+                    # caller-supplied headers or our CSRF header to another origin.
+                    if (
+                        url.raw_host not in RETAIL_HOSTS
+                        or target.raw_host not in RETAIL_HOSTS
+                        or next_method != HTTPMethod.GET
+                        or data is not None
+                        or has_extended_headers
+                        or getattr(self._session, "auth", None) is not None
+                        or self._session.trust_env
+                        or any(
+                            key.lower() not in _SAFE_SESSION_REDIRECT_HEADERS
+                            for key in self._session.headers
+                        )
+                    ):
+                        raise CannotConnect("Untrusted cross-origin Amazon redirect")
+                    headers = self._request_headers(None)
+                method, url = next_method, target
+                hop += 1
+            finally:
+                response.release()
+
+    async def _request_with_retries(  # noqa: PLR0913
+        self,
+        method: str,
+        url: URL,
+        data: dict[str, Any] | list[dict[str, Any]] | bytes | None,
+        headers: dict[str, str],
+        *,
+        fail_fast: bool,
+        has_extended_headers: bool,
+    ) -> tuple[ClientResponse, bool]:
+        for delay in () if fail_fast else (2, 5):
+            response, redirected = await self._request_with_redirects(
+                method, url, data, headers, has_extended_headers=has_extended_headers
+            )
+            if response.status not in _RETRY_STATUSES:
+                return response, redirected
+            response.release()
+            _LOGGER.info("Sleeping before retrying Amazon API call")
+            await asyncio.sleep(delay)
+        return await self._request_with_redirects(
+            method, url, data, headers, has_extended_headers=has_extended_headers
+        )
+
+    async def _check_response_status(
+        self, response: ClientResponse, initial_url: URL, *, redirected: bool
+    ) -> None:
+        if response.status == HTTPStatus.OK:
+            return
+        if response.status in {
+            HTTPStatus.FORBIDDEN,
+            HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
+            HTTPStatus.UNAUTHORIZED,
+        }:
+            raise CannotAuthenticate(await self.http_phrase_error(response.status))
+        if not await self._ignore_ap_signin_error(
+            response, initial_url, redirected=redirected
+        ) and not await self._ignore_capabilities_error(response):
+            raise CannotRetrieveData(
+                f"Request failed: {await self.http_phrase_error(response.status)}"
+            )
+
+    def _update_csrf_cookie(self, response: ClientResponse) -> None:
+        cookie = response.cookies.get(CSRF_COOKIE)
+        if cookie is None:
+            return
+        if cookie["domain"]:
+            try:
+                domain = validate_cookie_domain(cookie["domain"])
+            except CannotConnect:
+                return
+            host = response.url.raw_host or ""
+            if host != domain and not host.endswith(f".{domain}"):
+                return
+        self._csrf_cookie = cookie.value or None
+        self._csrf_origin = response.url.origin() if self._csrf_cookie else None
+
+    async def _save_diagnostics(self, response: ClientResponse) -> None:
+        if self._save_data.callback:
+            await self._save_data.callback(
+                self._save_data.path,
+                orjson.dumps({"status": response.status}).decode("ascii"),
+                str(response.url.origin()),
+                HTTP_CONTENT_TYPE_JSON,
+            )
+
     async def session_request(  # noqa: PLR0913
         self,
         method: str,
@@ -299,120 +546,47 @@ class AmazonHttpWrapper:
         *,
         fail_fast: bool = False,
     ) -> tuple[BeautifulSoup, ClientResponse]:
-        """Return request response context data."""
-        _LOGGER.debug(
-            "%s request: %s with payload %s [json=%s]",
-            method,
-            url,
-            scrub_fields(input_data) if input_data else None,
-            json_data,
-        )
-
-        headers = DEFAULT_HEADERS.copy()
-        headers.update({"User-Agent": REQUEST_AGENT["Browser"]})
-        headers.update({"Accept-Language": self._session_state_data.language})
-        headers.update({"x-amzn-client": "github.com/chemelli74/aioamazondevices"})
-        headers.update({"x-amzn-build-version": __version__})
-
-        if extended_headers:
-            _LOGGER.debug("Adding to headers: %s", scrub_fields(extended_headers))
-            headers.update(extended_headers)
-
-        if self._csrf_cookie:
-            csrf = {CSRF_COOKIE: self._csrf_cookie}
-            _LOGGER.debug("Adding to headers: %s", csrf)
-            headers.update(csrf)
-
+        """Return parsed HTML and a fully read response from a trusted destination."""
+        url = self._validate_request_url(url)
+        method = method.upper()
+        if method not in {
+            HTTPMethod.GET,
+            HTTPMethod.HEAD,
+            HTTPMethod.POST,
+            HTTPMethod.PUT,
+            HTTPMethod.PATCH,
+            HTTPMethod.DELETE,
+            HTTPMethod.OPTIONS,
+        }:
+            raise CannotConnect("Unsupported Amazon request method")
+        _LOGGER.debug("Request to Amazon origin %s", url.origin())
+        headers = self._request_headers(extended_headers)
         if json_data:
-            json_header = {"Content-Type": "application/json; charset=utf-8"}
-            _LOGGER.debug("Adding to headers: %s", json_header)
-            headers.update(json_header)
-
-        _cookies = (
-            self._load_website_cookies(self._session_state_data.language)
-            if self._session_state_data.login_stored_data
-            else self._cookies
-        )
-        await self.set_cookies(
-            _cookies,
-            URL.build(
-                scheme="https", host=f".amazon.{self._session_state_data.domain}"
-            ),
-        )
-        # Needed for global endpoints like COMM_SITE and HTTP2_SITE
-        if self._session_state_data.domain != "com":
-            await self.set_cookies(
-                _cookies, URL.build(scheme="https", host=".amazon.com")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        await self._prepare_cookies()
+        try:
+            response, redirected = await self._request_with_retries(
+                method,
+                url,
+                orjson.dumps(input_data) if json_data else input_data,
+                headers,
+                fail_fast=fail_fast,
+                has_extended_headers=bool(extended_headers),
             )
-
-        resp: ClientResponse
-        retry_delays = [0, 2, 5] if not fail_fast else [0]
-        for delay in retry_delays:
-            if delay:
-                _LOGGER.info(
-                    "Sleeping for %s seconds before retrying API call to %s", delay, url
-                )
-                await asyncio.sleep(delay)
-
             try:
-                resp = await self._session.request(
-                    method,
-                    url,
-                    data=input_data if not json_data else orjson.dumps(input_data),
-                    headers=headers,
-                )
-
-            except (TimeoutError, ClientConnectionError) as exc:
-                _LOGGER.warning("Connection error to %s: %s", url, repr(exc))
-                raise CannotConnect(f"Connection error during {method}") from exc
-
-            # Retry with a delay only for specific HTTP status
-            # that can benefits of a back-off
-            if resp.status not in [
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                HTTPStatus.TOO_MANY_REQUESTS,
-            ]:
-                break
-
-        if csrf_value := resp.cookies.get(CSRF_COOKIE, Morsel()).value:
-            self._csrf_cookie = csrf_value
-            _LOGGER.debug("CSRF cookie value: <%s> [%s]", self._csrf_cookie, url)
-
-        content_type: str = resp.headers.get("Content-Type", "")
-        _LOGGER.debug(
-            "Response for url %s :\nstatus      : %s \
-                                  \ncontent type: %s ",
-            url,
-            resp.status,
-            content_type,
-        )
-
-        if resp.status != HTTPStatus.OK:
-            if resp.status in [
-                HTTPStatus.FORBIDDEN,
-                HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
-                HTTPStatus.UNAUTHORIZED,
-            ]:
-                raise CannotAuthenticate(await self.http_phrase_error(resp.status))
-            if not await self._ignore_ap_signin_error(
-                resp
-            ) and not await self._ignore_capabilities_error(resp):
-                raise CannotRetrieveData(
-                    f"Request failed: {await self.http_phrase_error(resp.status)}"
-                )
-
-        raw_content = await resp.read()
-
-        if self._save_data.callback:
-            await self._save_data.callback(
-                self._save_data.path,
-                raw_content.decode("utf-8"),
-                url.human_repr(),
-                content_type,
-            )
-
-        return BeautifulSoup(raw_content or "", "html.parser"), resp
+                await self._check_response_status(response, url, redirected=redirected)
+                self._update_csrf_cookie(response)
+                raw_content = await response.read()
+            except BaseException:
+                response.release()
+                raise
+        except (TimeoutError, ClientError, TypeError, ValueError):
+            _LOGGER.warning("Amazon HTTP connection error")
+        else:
+            _LOGGER.debug("Amazon HTTP response status: %s", response.status)
+            await self._save_diagnostics(response)
+            return BeautifulSoup(raw_content or "", "html.parser"), response
+        raise CannotConnect("Amazon HTTP connection error")
 
     async def response_to_json(
         self,
@@ -420,31 +594,35 @@ class AmazonHttpWrapper:
         description: str,
         content_type: str | None = HTTP_CONTENT_TYPE_JSON,
     ) -> dict[str, Any]:
-        """Convert response to JSON, if possible."""
+        """Convert response to JSON, without logging response data."""
         try:
             data = await raw_resp.json(loads=orjson.loads, content_type=content_type)
-            if not data:
-                # An empty array is a valid "no items" reply, e.g. no routines
-                if not isinstance(data, list):
-                    _LOGGER.warning("Empty JSON data received")
-                data = {}
-            if isinstance(data, list):
-                # if anonymous array is returned wrap it inside
-                # generated key to convert list to dict
-                data = {ARRAY_WRAPPER: data}
-            if description:
-                _LOGGER.debug("JSON '%s' data: %s", description, scrub_fields(data))
-            return cast("dict[str, Any]", data)
-        except ContentTypeError as exc:
+        except ContentTypeError:
             if URI_SIGNIN in raw_resp.url.path:
-                # content was not JSON and user has been redirected
-                # to signin page
-                raise CannotAuthenticate(
+                error: Exception = CannotAuthenticate(
                     "Authentication failed, check credentials"
-                ) from exc
-            raise ValueError("Response not in JSON format") from exc
-        except orjson.JSONDecodeError as exc:
-            raise ValueError("Response with corrupted JSON format") from exc
+                )
+            else:
+                error = ValueError("Response not in JSON format")
+        except (orjson.JSONDecodeError, UnicodeError):
+            error = ValueError("Response with corrupted JSON format")
+        else:
+            return self._normalize_json(data, description)
+        raise error
+
+    @staticmethod
+    def _normalize_json(data: Any, description: str) -> dict[str, Any]:  # noqa: ANN401
+        if not data:
+            if not isinstance(data, list):
+                _LOGGER.warning("Empty JSON data received")
+            return {}
+        if isinstance(data, list):
+            return {ARRAY_WRAPPER: data}
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object or array")  # noqa: TRY004
+        if description:
+            _LOGGER.debug("Amazon JSON response parsed")
+        return cast("dict[str, Any]", data)
 
     async def clear_cookies(self) -> None:
         """Clear session cookies."""
@@ -454,17 +632,31 @@ class AmazonHttpWrapper:
     async def clear_csrf_cookie(self) -> None:
         """Clear CSRF cookie."""
         self._csrf_cookie = None
+        self._csrf_origin = None
 
     async def set_cookies(self, cookies: dict[str, str], domain_url: URL) -> None:
         """Set session cookies."""
         # Set an explicit domain attribute so cookies match all subdomains.
         # aiohttp 3.14.4 changed how it handles cookies domains
-        domain = (domain_url.host or "").lstrip(".")
+        domain = validate_cookie_domain(domain_url.raw_host)
+        validate_https_url(
+            domain_url.with_host(domain), allowed_hosts=COOKIE_DOMAINS, origin_only=True
+        )
+        current_domain = f"amazon.{self._session_state_data.domain}"
+        if not any(
+            domain == root or domain in {f"www.{root}", f"alexa.{root}"}
+            for root in {current_domain, "amazon.com"}
+        ):
+            raise CannotConnect("Cookie domain outside current Amazon region")
         jar_cookies: SimpleCookie = SimpleCookie()
-        for name, value in cookies.items():
-            jar_cookies[name] = value
-            jar_cookies[name]["domain"] = f".{domain}"
-            jar_cookies[name]["path"] = "/"
+        try:
+            for name, value in cookies.items():
+                jar_cookies[name] = value
+                jar_cookies[name]["domain"] = f".{domain}"
+                jar_cookies[name]["path"] = "/"
+                jar_cookies[name]["secure"] = True
+        except (CookieError, TypeError, ValueError):
+            raise CannotConnect("Invalid Amazon cookie data") from None
         self._session.cookie_jar.update_cookies(
             jar_cookies, URL.build(scheme="https", host=domain)
         )

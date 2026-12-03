@@ -3,6 +3,7 @@
 
 """Tests for the HTTP wrapper."""
 
+import json
 from collections.abc import AsyncIterator, Callable
 from http import HTTPMethod, HTTPStatus
 from pathlib import Path
@@ -29,6 +30,7 @@ from aioamazondevices.exceptions import (
     CannotConnect,
     CannotRetrieveData,
 )
+from aioamazondevices.http_wrapper import AmazonHttpWrapper
 from aioamazondevices.structures import AmazonSaveDataConfig
 
 from .const import TEST_ACCESS_TOKEN, TEST_CSRF, TEST_EMAIL, TEST_PASSWORD
@@ -57,6 +59,21 @@ async def _body(request: web.Request) -> web.Response:
 async def _status_no_content(_: web.Request) -> web.Response:
     """Reply with no content, as the capabilities endpoint does."""
     return web.Response(status=HTTPStatus.NO_CONTENT)
+
+
+@pytest.fixture(autouse=True)
+def allow_local_test_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Permit loopback HTTP only in this module's real-server tests."""
+    validate = AmazonHttpWrapper._validate_request_url
+
+    def validate_test_url(url: URL) -> URL:
+        if url.scheme == "http" and url.raw_host == "127.0.0.1":
+            return url
+        return validate(url)
+
+    monkeypatch.setattr(
+        AmazonHttpWrapper, "_validate_request_url", staticmethod(validate_test_url)
+    )
 
 
 @pytest.fixture
@@ -310,7 +327,7 @@ async def test_expected_errors_ignored(
 async def test_save_data_callback(
     client_session: ClientSession, tmp_path: Path, server: TestServer
 ) -> None:
-    """Each response is passed to the save data callback."""
+    """Only status metadata and the origin reach the save callback."""
     callback = AsyncMock()
     api = AmazonEchoApi(
         client_session,
@@ -322,9 +339,13 @@ async def test_save_data_callback(
 
     await api._http_wrapper.session_request(HTTPMethod.GET, url)
 
-    callback.assert_awaited_once_with(
-        tmp_path, "hello", url.human_repr(), "text/plain; charset=utf-8"
-    )
+    callback.assert_awaited_once()
+    assert callback.await_args is not None
+    path, data, target, content_type = callback.await_args.args
+    assert path == tmp_path
+    assert json.loads(data) == {"status": HTTPStatus.OK}
+    assert target == str(url.origin())
+    assert content_type == "application/json"
 
 
 @pytest.mark.anyio

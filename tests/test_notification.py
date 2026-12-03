@@ -211,12 +211,12 @@ async def test_parse_next_occurrence(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("site", "pattern", "expected"),
+    ("country_code", "pattern", "expected"),
     [
-        pytest.param("com", "XXXX-WD", _at(30, 7), id="default-weekdays"),
-        pytest.param("com", "XXXX-WE", _at(31, 7), id="default-weekends"),
-        pytest.param("co.il", "XXXX-WD", _at(1, 7), id="fri-sat-weekdays"),
-        pytest.param("co.il", "XXXX-WE", _at(30, 7), id="fri-sat-weekends"),
+        pytest.param("us", "XXXX-WD", _at(30, 7), id="default-weekdays"),
+        pytest.param("us", "XXXX-WE", _at(31, 7), id="default-weekends"),
+        pytest.param("il", "XXXX-WD", _at(1, 7), id="fri-sat-weekdays"),
+        pytest.param("il", "XXXX-WE", _at(30, 7), id="fri-sat-weekends"),
         pytest.param("ir", "XXXX-WD", _at(31, 7), id="thu-fri-weekdays"),
         pytest.param("ir", "XXXX-WE", _at(30, 7), id="thu-fri-weekends"),
     ],
@@ -224,7 +224,7 @@ async def test_parse_next_occurrence(
 async def test_parse_next_occurrence_country_weekend(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
-    site: str,
+    country_code: str,
     pattern: str,
     expected: datetime,
 ) -> None:
@@ -234,7 +234,8 @@ async def test_parse_next_occurrence_country_weekend(
     but skips Friday where it is part of the weekend.
     """
     monkeypatch.setattr(FrozenDatetime, "frozen", _at(29, 12))
-    api._session_state_data.country_specific_data(f"https://www.amazon.{site}")
+    # Exercise calendar rules independently of the network marketplace allowlist.
+    monkeypatch.setattr(api._session_state_data, "_country_code", country_code)
     schedule = {"type": "Alarm", "recurringPattern": pattern, "originalTime": "07:00"}
 
     assert api._notification_handler._parse_next_occurrence(schedule) == expected
