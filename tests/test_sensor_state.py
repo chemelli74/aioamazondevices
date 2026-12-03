@@ -8,10 +8,16 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from yarl import URL
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.const.devices import DEVICE_TYPE_AQM, DEVICE_TYPE_THERMOSTAT
+from aioamazondevices.const.devices import (
+    DEVICE_TYPE_AQM,
+    DEVICE_TYPE_GLOW,
+    DEVICE_TYPE_THERMOSTAT,
+)
 from aioamazondevices.const.http import ARRAY_WRAPPER
+from aioamazondevices.exceptions import CannotConnect
 from aioamazondevices.implementation import feature_property_definitions
 from aioamazondevices.structures import AmazonDevice, AmazonDeviceSensor
 
@@ -423,3 +429,112 @@ async def test_endpoint_states_are_keyed_by_endpoint_id(
     assert await api._sensor_handler._get_polled_sensor_states(["endpoint-1"]) == {
         "endpoint-1": endpoint
     }
+
+
+@pytest.mark.anyio
+async def test_poll_only_accepts_requested_endpoint_ids(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Ignore malformed and unsolicited IDs rather than inserting them in the poll."""
+    valid = {"endpointId": "endpoint-1", "features": []}
+    mock_json_response(
+        {
+            "data": {
+                "listEndpoints": {
+                    "endpoints": [
+                        {"endpointId": [], "features": []},
+                        {"endpointId": "unrequested", "features": []},
+                        valid,
+                    ]
+                }
+            }
+        }
+    )
+    assert await api._sensor_handler._get_polled_sensor_states(["endpoint-1"]) == {
+        "endpoint-1": valid
+    }
+
+
+@pytest.mark.anyio
+async def test_poll_rejects_non_alexa_origin(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send the sensor query only to the Alexa role."""
+    monkeypatch.setattr(
+        type(api._session_state_data),
+        "alexa_website_url",
+        property(lambda _: URL("https://www.amazon.com")),
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    with pytest.raises(CannotConnect):
+        await api._sensor_handler._get_polled_sensor_states(["endpoint-1"])
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_color_structured_value_is_preserved(
+    make_device: Callable[..., AmazonDevice],
+    sync_sensors: Callable[..., dict[str, AmazonDeviceSensor]],
+) -> None:
+    """Structured color values remain available to the caller."""
+    color = {"hue": 12.0, "saturation": 0.5, "brightness": 0.8}
+    endpoint: dict[str, Any] = {
+        "features": [
+            {
+                "name": "color",
+                "properties": [{"name": "color", "colorStateValue": color}],
+            }
+        ]
+    }
+    sensors = sync_sensors(
+        endpoint, make_device(TEST_SERIAL_1, device_type=DEVICE_TYPE_GLOW)
+    )
+    actual: object = sensors["color"].value
+    assert actual == color
+
+
+@pytest.mark.anyio
+async def test_zero_brightness_is_a_valid_reading(
+    make_device: Callable[..., AmazonDevice],
+    sync_sensors: Callable[..., dict[str, AmazonDeviceSensor]],
+) -> None:
+    """A scalar zero is a reading, not an empty response."""
+    endpoint: dict[str, Any] = {
+        "features": [
+            {
+                "name": "brightness",
+                "properties": [{"name": "brightness", "brightnessStateValue": 0}],
+            }
+        ]
+    }
+    sensors = sync_sensors(
+        endpoint, make_device(TEST_SERIAL_1, device_type=DEVICE_TYPE_GLOW)
+    )
+    assert sensors["brightness"].value == 0
+    assert not sensors["brightness"].error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [["private-value"], 12, "private-value"])
+async def test_malformed_color_is_ignored(
+    make_device: Callable[..., AmazonDevice],
+    sync_sensors: Callable[..., dict[str, AmazonDeviceSensor]],
+    debug_logs: pytest.LogCaptureFixture,
+    value: object,
+) -> None:
+    """Color must be a structured object, not an arbitrary scalar or list."""
+    endpoint: dict[str, Any] = {
+        "features": [
+            {
+                "name": "color",
+                "properties": [{"name": "color", "colorStateValue": value}],
+            }
+        ]
+    }
+    assert (
+        sync_sensors(endpoint, make_device(TEST_SERIAL_1, device_type=DEVICE_TYPE_GLOW))
+        == {}
+    )
+    assert "private-value" not in debug_logs.text

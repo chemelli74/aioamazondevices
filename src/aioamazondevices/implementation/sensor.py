@@ -3,13 +3,12 @@
 
 """Sensor module for Amazon devices."""
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from http import HTTPMethod
 from typing import Any
-
-from yarl import URL
 
 from aioamazondevices.const.devices import SPEAKER_GROUP_FAMILY
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NEXUS_GRAPHQL
@@ -23,6 +22,7 @@ from aioamazondevices.implementation.feature_property_definitions import (
     FeaturePropertyDefinition,
     resolve_feature_property_definition,
 )
+from aioamazondevices.security import ALEXA_HOSTS, validate_https_url
 from aioamazondevices.structures import AmazonDevice, AmazonDeviceSensor
 from aioamazondevices.utils import (
     _LOGGER,
@@ -55,35 +55,69 @@ class SensorValue:
     sensor: AmazonDeviceSensor
 
 
-def _parse_sample_timestamp(
-    raw_timestamp: str | None,
-    sensor_name: str,
-    serial_number: str,
-) -> datetime | None:
-    """Parse a sensor sample timestamp, if present."""
-    if not raw_timestamp:
+def _parse_sample_timestamp(raw_timestamp: object) -> datetime | None:
+    """Parse sample timestamps without exposing their contents."""
+    if raw_timestamp is None or raw_timestamp == "":
+        return None
+    if not isinstance(raw_timestamp, str):
+        _LOGGER.warning("Sensor has an unparsable timeOfSample")
         return None
     try:
-        return datetime.fromisoformat(raw_timestamp)
-    except (TypeError, ValueError):
-        _LOGGER.warning(
-            "Sensor %s [device %s] has an unparsable timeOfSample: %s",
-            sensor_name,
-            serial_number,
-            raw_timestamp,
-        )
+        timestamp = datetime.fromisoformat(raw_timestamp)
+    except ValueError:
+        _LOGGER.warning("Sensor has an unparsable timeOfSample")
         return None
+    # Treat zone-less samples as UTC to keep comparisons with zoned samples safe.
+    return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
 
 
 def _iter_endpoint_properties(
     endpoint: dict[str, Any],
 ) -> Iterator[tuple[str, str, dict[str, Any]]]:
-    """Yield (feature name, instance, property) for every property of an endpoint."""
-    for feature in endpoint.get("features") or []:
-        feature_name: str = feature.get("name") or ""
-        instance: str = feature.get("instance") or ""
-        for feature_property in feature.get("properties") or []:
-            yield feature_name, instance, feature_property
+    """Yield only well-formed feature and property identifiers."""
+    features = endpoint.get("features")
+    if not isinstance(features, list):
+        return
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        feature_name = feature.get("name")
+        instance = feature.get("instance")
+        properties = feature.get("properties")
+        if not (
+            isinstance(feature_name, str)
+            and feature_name.strip()
+            and (instance is None or isinstance(instance, str))
+            and isinstance(properties, list)
+        ):
+            continue
+        for feature_property in properties:
+            if not isinstance(feature_property, dict):
+                continue
+            name = feature_property.get("name")
+            if isinstance(name, str) and name.strip():
+                yield feature_name, instance or "", feature_property
+
+
+def _valid_sensor_value(value: object, property_name: str) -> bool:
+    """Accept scalar values and the two existing structured value types."""
+    if property_name in {"color", "allowedTemperatureRange"}:
+        return isinstance(value, dict) and bool(value)
+    if property_name in {
+        "temperature",
+        "illuminance",
+        "rangeValue",
+        "brightness",
+        "targetSetpoint",
+        "upperSetpoint",
+        "lowerSetpoint",
+    }:
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, float):
+            return math.isfinite(value)
+        return isinstance(value, int)
+    return isinstance(value, str) and bool(value)
 
 
 def _parse_property(
@@ -92,32 +126,27 @@ def _parse_property(
     feature_name: str,
     instance: str,
     definition: FeaturePropertyDefinition,
-    serial_number: str,
 ) -> AmazonDeviceSensor | None:
     """Parse a single GraphQL property into a sensor, None if it cannot be used."""
     property_name: str = feature_property.get("name") or ""
     template = definition.template
     value: str | int | float | None = None
     scale: str | None = None
-    time_of_sample = _parse_sample_timestamp(
-        feature_property.get("timeOfSample"),
-        property_name,
-        serial_number,
-    )
+    time_of_sample = _parse_sample_timestamp(feature_property.get("timeOfSample"))
 
-    # "error" can be None, missing, or a dict
-    api_error = feature_property.get("error") or {}
-    error_type = api_error.get("type")
-    error_msg = api_error.get("message")
+    # "error" can be None, missing, or a dict. Preserve typed remote error
+    # metadata for consumers, but never include it in diagnostics.
+    api_error = feature_property.get("error")
+    if api_error is not None and not isinstance(api_error, dict):
+        _LOGGER.warning("Sensor ignored due to malformed error metadata")
+        return None
+    error_type = None
+    error_msg = None
     if not api_error:
         try:
             value_raw = feature_property[template["value_key"]]
-            if not value_raw:
-                _LOGGER.warning(
-                    "Sensor %s [device %s] ignored due to empty value",
-                    property_name,
-                    serial_number,
-                )
+            if value_raw is None or value_raw in ("", {}):
+                _LOGGER.warning("Sensor ignored due to empty value")
                 return None
             scale = (
                 value_raw[scale_template]
@@ -129,23 +158,20 @@ def _parse_property(
                 if (subkey_template := template.get("value_subkey"))
                 else value_raw
             )
-
-        except (KeyError, ValueError) as exc:
-            _LOGGER.warning(
-                "Sensor %s [device %s] ignored due to errors in feature %s: %s",
-                property_name,
-                serial_number,
-                feature_property,
-                repr(exc),
-            )
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.warning("Sensor ignored due to errors in feature")
+            return None
+        if not _valid_sensor_value(value, property_name) or (
+            scale is not None and not isinstance(scale, str)
+        ):
+            _LOGGER.warning("Sensor ignored due to invalid value or scale")
             return None
     else:
-        _LOGGER.debug(
-            "error in sensor %s - %s - %s",
-            property_name,
-            error_type,
-            error_msg,
-        )
+        raw_type = api_error.get("type")
+        raw_message = api_error.get("message")
+        error_type = raw_type if isinstance(raw_type, str) else None
+        error_msg = raw_message if isinstance(raw_message, str) else None
+        _LOGGER.debug("Error reported for sensor")
 
     if temperature_error := (
         feature_name == "temperatureSensor"
@@ -155,7 +181,7 @@ def _parse_property(
         # Amazon placeholder for "no reading yet", not a measurement
         error_type = "INVALID_TEMPERATURE"
         error_msg = f"{value} {scale} is invalid."
-        _LOGGER.debug("invalid value in sensor %s - %s", property_name, error_msg)
+        _LOGGER.debug("Invalid temperature calibration value")
 
     # an override without a scale keeps the one read from the value
     if definition.override is not None:
@@ -226,7 +252,6 @@ def _parse_tracked_values(
                 feature_name=feature_name,
                 instance=instance,
                 definition=tracked.definition,
-                serial_number=tracked.serial_number,
             )
         ) is None:
             continue
@@ -307,7 +332,9 @@ class AmazonSensorHandler:
         for serial_number, device in devices.items():
             if not device.endpoint_id:
                 continue
-            if (endpoint_state := endpoint_states.get(device.endpoint_id)) is None:
+            if not isinstance(
+                endpoint_state := endpoint_states.get(device.endpoint_id), dict
+            ):
                 missing.append(serial_number)
                 continue
 
@@ -328,7 +355,7 @@ class AmazonSensorHandler:
                 sensors[serial_number] = device_sensors
 
         if missing:
-            _LOGGER.error("Devices missing from sensor sync: %s", missing)
+            _LOGGER.error("Devices missing from sensor sync: %d", len(missing))
 
         polled = [
             (sensor_id[0], tracked)
@@ -356,7 +383,7 @@ class AmazonSensorHandler:
             polled.update((v.serial_number, v.sensor.name) for v in sensor_values)
 
         if missing := self._polled_sensors - polled:
-            _LOGGER.warning("Sensors missing from poll: %s", sorted(missing))
+            _LOGGER.warning("Sensors missing from poll: %d", len(missing))
             for serial_number, sensor_key in missing:
                 if sensor := self._sensors.get(serial_number, {}).get(sensor_key):
                     sensor.error = True
@@ -419,11 +446,14 @@ class AmazonSensorHandler:
             }
         ]
 
+        origin = validate_https_url(
+            self._session_state_data.alexa_website_url,
+            allowed_hosts=ALEXA_HOSTS,
+            origin_only=True,
+        )
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_NEXUS_GRAPHQL
-            ),
+            url=origin.joinpath(URI_NEXUS_GRAPHQL),
             input_data=payload,
             json_data=True,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
@@ -443,7 +473,8 @@ class AmazonSensorHandler:
             return {}
 
         return {
-            endpoint["endpointId"]: endpoint
+            endpoint_id: endpoint
             for endpoint in endpoints
-            if endpoint.get("endpointId")
+            if isinstance(endpoint_id := endpoint.get("endpointId"), str)
+            and endpoint_id in endpoint_ids
         }

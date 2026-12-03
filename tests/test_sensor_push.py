@@ -4,19 +4,22 @@
 """Tests for sensor sync, poll and push handling in AmazonSensorHandler."""
 
 from collections.abc import Callable
-from typing import Any
+from datetime import datetime
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import DEVICE_TYPE_AQM, DEVICE_TYPE_THERMOSTAT
+from aioamazondevices.const.sensors import TEMPERATURE_CALIBRATION_VALUE
 from aioamazondevices.implementation.device import _parse_features
 from aioamazondevices.implementation.sensor import AmazonSensorHandler
 from aioamazondevices.structures import AmazonDevice
 
 from .const import TEST_SERIAL_1, TEST_SERIAL_2
 
+MARKER = "synthetic-sensor-marker"
 ENDPOINT = "endpoint-1"
 SYNCED_TEMPERATURE = 20.0
 SYNCED_ILLUMINANCE = 5.0
@@ -158,7 +161,8 @@ async def test_sync_missing_endpoint_drops_sensors(
 
     assert TEST_SERIAL_1 not in api.sensors
     assert not handler.is_tracked_endpoint(ENDPOINT)
-    assert f"Devices missing from sensor sync: ['{TEST_SERIAL_1}']" in caplog.text
+    assert "Devices missing from sensor sync: 1" in caplog.text
+    assert TEST_SERIAL_1 not in caplog.text
 
 
 @pytest.mark.anyio
@@ -321,9 +325,8 @@ async def test_poll_missing_sensor_flags_errored(
 
     assert api.sensors[TEST_SERIAL_1]["illuminance"].error
     assert not api.sensors[TEST_SERIAL_1]["temperature"].error
-    assert f"Sensors missing from poll: [('{TEST_SERIAL_1}', 'illuminance')]" in (
-        caplog.text
-    )
+    assert "Sensors missing from poll: 1" in caplog.text
+    assert TEST_SERIAL_1 not in caplog.text
 
 
 @pytest.mark.anyio
@@ -637,3 +640,150 @@ async def test_smart_home_calibration_push(
     assert sensor.value == value
     assert sensor.error is error
     assert sensor.error_type == error_type
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "features",
+    [
+        None,
+        MARKER,
+        {},
+        [None, MARKER, {"name": []}],
+        [{"name": "temperatureSensor", "instance": {}, "properties": []}],
+        [{"name": "temperatureSensor", "properties": MARKER}],
+        [{"name": "temperatureSensor", "properties": [None, {"name": []}]}],
+    ],
+)
+@pytest.mark.usefixtures("handler")
+async def test_malformed_nested_push_is_ignored(
+    api: AmazonEchoApi,
+    debug_logs: pytest.LogCaptureFixture,
+    features: object,
+) -> None:
+    """Malformed identifiers and containers never abort the push handler."""
+    subscriber = AsyncMock()
+    api.on_sensor_event.append(subscriber)
+    api.on_sensor_event.freeze()
+    await api._http2_push_event_handler(
+        "FDAL_UPDATE", {"entity": {"id": ENDPOINT}, "data": {"features": features}}
+    )
+    subscriber.assert_not_awaited()
+    assert api.sensors[TEST_SERIAL_1]["temperature"].value == SYNCED_TEMPERATURE
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"value": MARKER},
+        {"value": {"value": [MARKER], "scale": "CELSIUS"}},
+        {"value": {"value": True, "scale": "CELSIUS"}},
+        {"value": {"value": float("inf"), "scale": "CELSIUS"}},
+        {"value": {"value": float("nan"), "scale": "CELSIUS"}},
+        {"value": {"value": MARKER, "scale": "CELSIUS"}},
+        {"value": {"value": 20, "scale": [MARKER]}},
+        {"error": MARKER},
+        {"error": []},
+    ],
+)
+async def test_bad_sensor_property_does_not_hide_valid_update(
+    handler: AmazonSensorHandler,
+    debug_logs: pytest.LogCaptureFixture,
+    fields: dict[str, Any],
+) -> None:
+    """An invalid temperature cannot prevent processing another valid property."""
+    malformed = _temperature(PUSHED_TEMPERATURE)
+    malformed["properties"][0].update(fields)
+    values = handler.parse_endpoint_state(
+        ENDPOINT, _endpoint(malformed, _illuminance(POLLED_ILLUMINANCE))
+    )
+    assert handler.store_values(values)
+    assert handler.sensors[TEST_SERIAL_1]["temperature"].value == SYNCED_TEMPERATURE
+    assert handler.sensors[TEST_SERIAL_1]["illuminance"].value == POLLED_ILLUMINANCE
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_private_sensor_diagnostics_are_redacted(
+    handler: AmazonSensorHandler, debug_logs: pytest.LogCaptureFixture
+) -> None:
+    """Remote error text, invalid timestamps and values are never logged."""
+    feature = _temperature(TEMPERATURE_CALIBRATION_VALUE, MARKER)
+    feature["properties"][0]["value"]["scale"] = MARKER
+    _store(handler, feature)
+    sensor = handler.sensors[TEST_SERIAL_1]["temperature"]
+    assert sensor.error_type == "INVALID_TEMPERATURE"
+    assert sensor.scale == MARKER
+    assert sensor.value == TEMPERATURE_CALIBRATION_VALUE
+    assert "Invalid temperature calibration value" in debug_logs.text
+    feature["properties"][0]["error"] = {"type": "NOT_FOUND", "message": MARKER}
+    _store(handler, feature)
+    sensor = handler.sensors[TEST_SERIAL_1]["temperature"]
+    assert sensor.error
+    assert sensor.error_type == "NOT_FOUND"
+    assert sensor.error_msg == MARKER
+    assert "unparsable timeOfSample" in debug_logs.text
+    assert "Error reported for sensor" in debug_logs.text
+    assert MARKER not in debug_logs.text
+    assert TEST_SERIAL_1 not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_malformed_sensor_error_fields_are_not_coerced(
+    handler: AmazonSensorHandler,
+) -> None:
+    """Keep the error flag, but never coerce malformed error metadata to text."""
+    feature = _temperature(SYNCED_TEMPERATURE)
+    feature["properties"][0]["error"] = {"type": [MARKER], "message": {}}
+    _store(handler, feature)
+    sensor = handler.sensors[TEST_SERIAL_1]["temperature"]
+    assert sensor.error
+    assert sensor.error_type is None
+    assert sensor.error_msg is None
+
+
+@pytest.mark.anyio
+async def test_naive_timestamp_compares_as_utc(handler: AmazonSensorHandler) -> None:
+    """An older zone-less sample cannot overwrite a newer zoned sample."""
+    _store(handler, _temperature(PUSHED_TEMPERATURE, LATER))
+    _store(handler, _temperature(SYNCED_TEMPERATURE, EARLIER.removesuffix("Z")))
+    assert handler.sensors[TEST_SERIAL_1]["temperature"].value == PUSHED_TEMPERATURE
+
+
+@pytest.mark.anyio
+async def test_sync_malformed_endpoint_is_treated_as_missing(
+    handler: AmazonSensorHandler,
+    devices: dict[str, AmazonDevice],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A malformed endpoint has the same behavior as an absent endpoint."""
+    handler.full_sensor_sync(devices, {ENDPOINT: cast("dict[str, Any]", MARKER)})
+    assert TEST_SERIAL_1 not in handler.sensors
+    assert "Devices missing from sensor sync: 1" in caplog.text
+    assert MARKER not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_new_naive_sample_retains_freshness(handler: AmazonSensorHandler) -> None:
+    """A newer zone-less sample is stored as UTC and protects against stale data."""
+    _store(handler, _temperature(PUSHED_TEMPERATURE, LATER.removesuffix("Z")))
+    _store(handler, _temperature(SYNCED_TEMPERATURE, EARLIER))
+    sensor = handler.sensors[TEST_SERIAL_1]["temperature"]
+    assert sensor.value == PUSHED_TEMPERATURE
+    assert sensor.time_of_sample == datetime.fromisoformat(LATER)
+
+
+@pytest.mark.anyio
+async def test_unknown_error_type_is_not_logged(
+    handler: AmazonSensorHandler, debug_logs: pytest.LogCaptureFixture
+) -> None:
+    """Preserve typed error metadata in the public sensor, not the log."""
+    feature = _temperature(SYNCED_TEMPERATURE)
+    feature["properties"][0]["error"] = {"type": MARKER, "message": MARKER}
+    _store(handler, feature)
+    sensor = handler.sensors[TEST_SERIAL_1]["temperature"]
+    assert sensor.error_type == MARKER
+    assert sensor.error_msg == MARKER
+    assert MARKER not in debug_logs.text
