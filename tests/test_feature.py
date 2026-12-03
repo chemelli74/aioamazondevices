@@ -20,7 +20,6 @@ from .const import FIXTURES_DIR, TEST_SERIAL_1
 
 ENDPOINT_ID = "amzn1.alexa.endpoint.00000000-0000-0000-0000-000000000000"
 INVALID_ENDPOINT_ID = "amzn1.alexa.endpoint.123"
-DEVICE_NAME = f"Echo {TEST_SERIAL_1}"
 MALFORMED = "Malformed response received setting"
 
 type JsonBody = dict[str, Any] | list[dict[str, Any]]
@@ -266,30 +265,27 @@ async def test_set_feature_malformed_responses_raise(
     [
         pytest.param(
             ("light", "turnOn", None),
-            f"Device ({DEVICE_NAME}) does not have feature: light.",
+            "Device does not have the requested feature.",
             id="unknown-feature",
         ),
         pytest.param(
             ("toggle", "turnOn", "99"),
-            f"Device ({DEVICE_NAME}) does not have feature: toggle instance: 99.",
+            "Device does not have the requested feature.",
             id="unknown-instance",
         ),
         pytest.param(
             ("toggle", "turnOn", None),
-            f"Device ({DEVICE_NAME}) does not have feature: toggle.",
+            "Device does not have the requested feature.",
             id="missing-instance",
         ),
         pytest.param(
             ("toggle", "setColor", "11"),
-            (
-                f"Operation: setColor not valid for device ({DEVICE_NAME})"
-                " feature: toggle instance: 11."
-            ),
+            "Operation not valid for the requested feature.",
             id="unsupported-operation-with-instance",
         ),
         pytest.param(
             ("power", "setColor", None),
-            f"Operation: setColor not valid for device ({DEVICE_NAME}) feature: power.",
+            "Operation not valid for the requested feature.",
             id="unsupported-operation",
         ),
     ],
@@ -323,7 +319,7 @@ async def test_set_feature_without_endpoint_raises(
 
     with pytest.raises(
         CannotSetFeature,
-        match=re.escape(f"Device ({DEVICE_NAME}) does not have an endpoint ID."),
+        match=re.escape("Device does not have an endpoint ID."),
     ):
         await api.call_feature_operation(device, "toggle", "turnOn", instance="11")
 

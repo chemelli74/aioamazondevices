@@ -285,7 +285,7 @@ async def test_item_change_event_emits_list_event(
                 "listItemId": TEST_ITEM_ID,
                 "eventName": "itemMoved",
             },
-            "Received unsupported list event type: itemMoved",
+            "Received unsupported list event type",
             id="unsupported",
         ),
     ],

@@ -4,15 +4,21 @@
 """Main module for Amazon devices."""
 
 import asyncio
+import os
+import stat
+import tempfile
 from collections.abc import Callable, Coroutine
+from contextlib import ExitStack
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from pathlib import Path
+from typing import Any, TypeGuard
 
 import httpx
 import orjson
 from aiohttp import ClientSession
 from aiosignal import Signal
-from anyio import Path
+from anyio import to_thread
 
 from aioamazondevices.implementation.communication import AlexaCommunicationsHandler
 from aioamazondevices.implementation.device import AmazonDeviceHandler
@@ -31,7 +37,12 @@ from .const.metadata import (
     VOLUME_MIN,
 )
 from .const.schedules import NOTIFICATION_DEBOUNCE_DELAY
-from .exceptions import CannotSetFeature, InvalidInputError, NoOnlineDevicesError
+from .exceptions import (
+    CannotAuthenticate,
+    CannotSetFeature,
+    InvalidInputError,
+    NoOnlineDevicesError,
+)
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from .implementation.dnd import AmazonDnDHandler
 from .implementation.history import AmazonHistoryHandler
@@ -57,10 +68,128 @@ from .structures import (
     AmazonVocalRecord,
     AmazonVolumeState,
 )
-from .utils import _LOGGER, scrub_fields
+from .utils import _LOGGER
 
 SETTINGS_FILENAME = "settings.json"
 SETTINGS_DEFAULT_DEVICE = "default_device"
+_MAX_SETTINGS_BYTES = 64 * 1024
+
+
+def _valid_identifier(value: object) -> TypeGuard[str]:
+    """Check that an identifier is a nonempty string."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _copy_login_data(value: object) -> dict[str, Any]:
+    """Own a snapshot of stored login data and validate the required serial."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise CannotAuthenticate("Invalid stored Amazon login data")
+    if value:
+        device_info = value.get("device_info")
+        serial = (
+            device_info.get("device_serial_number")
+            if isinstance(device_info, dict)
+            else None
+        )
+        if not _valid_identifier(serial):
+            raise CannotAuthenticate("Invalid stored Amazon device identifier")
+    return deepcopy(value)
+
+
+def _valid_volume(value: object) -> TypeGuard[int]:
+    """Accept only integer volumes in the supported range, excluding bool."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and VOLUME_MIN <= value <= VOLUME_MAX
+    )
+
+
+def _valid_payload(value: object) -> bool:
+    """Check the public feature payload container, not feature-specific values."""
+    return value is None or isinstance(value, dict)
+
+
+def _device_serial(payload: dict[str, Any]) -> str | None:
+    """Extract a valid serial from a possibly malformed push payload."""
+    doppler = payload.get("dopplerId")
+    serial = doppler.get("deviceSerialNumber") if isinstance(doppler, dict) else None
+    return serial if _valid_identifier(serial) else None
+
+
+def _read_settings_bytes(path: Path) -> bytes:
+    """Read only a bounded regular file, without following its final symlink."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Invalid settings file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Invalid settings file")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            raw = file.read(_MAX_SETTINGS_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        raise ValueError("Settings file exceeds size limit")
+    return raw
+
+
+def _read_settings(path: Path) -> dict[str, Any]:
+    """Read only the default device setting, ignoring malformed files safely."""
+    try:
+        settings = orjson.loads(_read_settings_bytes(path))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        _LOGGER.warning("Ignoring invalid settings file")
+        return {}
+    if not isinstance(settings, dict) or not _valid_identifier(
+        serial := settings.get(SETTINGS_DEFAULT_DEVICE)
+    ):
+        _LOGGER.warning("Ignoring invalid settings file")
+        return {}
+    return {SETTINGS_DEFAULT_DEVICE: serial}
+
+
+def _check_settings_destination(path: Path) -> None:
+    """Allow a new file or an existing regular file, never a special file."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise OSError("Invalid settings destination")
+
+
+def _write_settings(path: Path, settings: dict[str, Any]) -> None:
+    """Replace settings atomically, writing only the default device identifier."""
+    serial = settings.get(SETTINGS_DEFAULT_DEVICE)
+    if not _valid_identifier(serial):
+        raise InvalidInputError("Invalid default device setting")
+    data = orjson.dumps({SETTINGS_DEFAULT_DEVICE: serial})
+    if len(data) > _MAX_SETTINGS_BYTES:
+        raise InvalidInputError("Settings file exceeds size limit")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _check_settings_destination(path)
+
+    # NamedTemporaryFile creates a private file on POSIX. Closing before
+    # replacement also permits the normal Windows file-sharing semantics.
+    with ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            cleanup.callback(temporary.unlink, missing_ok=True)
+            file.write(data)
+        temporary.replace(path)
+        cleanup.pop_all()
 
 
 class AmazonEchoApi:
@@ -75,18 +204,23 @@ class AmazonEchoApi:
         save_data: AmazonSaveDataConfig,
         login_data: dict[str, Any] | None = None,
     ) -> None:
-        """Initialize the scanner."""
+        """Initialize the scanner with a caller-owned HTTP session.
+
+        Stored login data is copied on input. Login results remain live session
+        data; callers should copy them before persisting a separate snapshot.
+        The settings directory is supplied and trusted by the caller.
+        """
         _LOGGER.debug("Initialize library v%s", __version__)
 
         self._settings_file = Path(save_data.path, SETTINGS_FILENAME)
         self._default_device_serial: str = ""
+        self._settings_lock = asyncio.Lock()
 
         # Check if there is a previous login, otherwise use default (US)
-        site = login_data.get("site", DEFAULT_SITE) if login_data else DEFAULT_SITE
-        _LOGGER.debug("Using site: %s", site)
-
+        stored = _copy_login_data(login_data)
+        site = stored.get("site", DEFAULT_SITE)
         self._session_state_data = AmazonSessionStateData(
-            site, login_email, login_password, login_data
+            site, login_email, login_password, stored
         )
 
         self._http_wrapper = AmazonHttpWrapper(
@@ -213,14 +347,17 @@ class AmazonEchoApi:
 
     async def get_default_device(self) -> AmazonDevice:
         """Return default device."""
-        return self._device_handler.devices[self._default_device_serial]
+        device = self._device_handler.devices.get(self._default_device_serial)
+        if device is None:
+            raise NoOnlineDevicesError("No default device available")
+        return device
 
     async def set_default_device(self, device: AmazonDevice) -> None:
         """Set default device and persist its serial number."""
-        self._default_device_serial = device.serial_number
-        await self._save_settings(
-            {SETTINGS_DEFAULT_DEVICE: self._default_device_serial}
-        )
+        async with self._settings_lock:
+            serial = device.serial_number
+            await self._save_settings({SETTINGS_DEFAULT_DEVICE: serial})
+            self._default_device_serial = serial
 
     async def _init_default_device(self) -> None:
         """Resolve default device serial from settings or the first online device.
@@ -255,27 +392,17 @@ class AmazonEchoApi:
 
     async def _load_settings(self) -> dict[str, Any]:
         """Load persisted settings from disk."""
-        if not await self._settings_file.exists():
-            return {}
-
-        try:
-            settings = orjson.loads(await self._settings_file.read_bytes())
-        except orjson.JSONDecodeError:
-            _LOGGER.warning("Ignoring invalid settings file: %s", self._settings_file)
-            return {}
-
-        if not isinstance(settings, dict):
-            _LOGGER.warning(
-                "Ignoring non-object settings file: %s", self._settings_file
-            )
-            return {}
-
-        return cast("dict[str, Any]", settings)
+        return await to_thread.run_sync(_read_settings, self._settings_file)
 
     async def _save_settings(self, settings: dict[str, Any]) -> None:
-        """Persist settings to disk."""
-        await self._settings_file.parent.mkdir(parents=True, exist_ok=True)
-        await self._settings_file.write_bytes(orjson.dumps(settings))
+        """Persist settings to disk without exposing local paths in errors."""
+        try:
+            await to_thread.run_sync(_write_settings, self._settings_file, settings)
+        except (OSError, ValueError):
+            error = InvalidInputError("Unable to persist device settings")
+        else:
+            return
+        raise error
 
     @property
     async def music_providers(self) -> dict[str, AmazonMusicProvider]:
@@ -406,10 +533,15 @@ class AmazonEchoApi:
         """Stop HTTP2 background processing."""
         # stop push events first, so no new notification task can start
         # while the existing ones are drained
-        if self._http2_client:
-            await self._http2_client.stop_processing()
-            self._http2_client = None
+        try:
+            if self._http2_client:
+                await self._http2_client.stop_processing()
+                self._http2_client = None
+        finally:
+            await self._stop_background_tasks()
 
+    async def _stop_background_tasks(self) -> None:
+        """Cancel and drain API-owned tasks without closing caller-owned clients."""
         tasks = tuple(self._notification_tasks)
         for task in tasks:
             task.cancel()
@@ -449,11 +581,9 @@ class AmazonEchoApi:
 
             try:
                 await self._resync_sensors()
-            except Exception as err:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Sensor resync after HTTP2 reconnect failed, "
-                    "retrying on next poll: %s",
-                    err,
+                    "Sensor resync after HTTP2 reconnect failed, retrying on next poll"
                 )
                 self._sensor_resync_required = True
 
@@ -469,9 +599,9 @@ class AmazonEchoApi:
             for sync_call in sync_calls:
                 try:
                     await sync_call()
-                except Exception as err:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     _LOGGER.warning(
-                        "%s after HTTP2 reconnect failed: %s", sync_call.__name__, err
+                        "%s after HTTP2 reconnect failed", sync_call.__name__
                     )
 
             if not self._resync_pending:
@@ -490,7 +620,7 @@ class AmazonEchoApi:
     async def _http2_push_event_handler(
         self, event_type: str, payload: dict[str, Any]
     ) -> None:
-        _LOGGER.debug("Event - %s : Payload - %s", event_type, scrub_fields(payload))
+        _LOGGER.debug("Received HTTP2 push event")
 
         match event_type:
             case AmazonPushMessage.VolumeChange.value:
@@ -508,7 +638,7 @@ class AmazonEchoApi:
             case AmazonPushMessage.SmartHome.value:
                 await self._handle_smart_home_event(payload)
             case _:
-                _LOGGER.debug("Unhandled push event type: %s", event_type)
+                _LOGGER.debug("Unhandled push event type")
 
     async def _handle_smart_home_event(self, payload: dict[str, Any]) -> None:
         # the endpoint ID is under "entity" and "data" holds the changed
@@ -517,9 +647,7 @@ class AmazonEchoApi:
         endpoint_id = entity.get("id") if isinstance(entity, dict) else None
         endpoint_state = payload.get("data")
         if not isinstance(endpoint_id, str) or not isinstance(endpoint_state, dict):
-            _LOGGER.warning(
-                "Received malformed smart home event: %s", scrub_fields(payload)
-            )
+            _LOGGER.warning("Received malformed smart home event")
             return
         if not self._sensor_handler.is_tracked_endpoint(endpoint_id):
             _LOGGER.debug("Ignoring smart home event for untracked endpoint")
@@ -547,10 +675,15 @@ class AmazonEchoApi:
                 await self._media_handler.sync_device_volumes()
                 self._device_volumes_initialized = True
 
-            if serial := payload.get("dopplerId", {}).get("deviceSerialNumber"):
-                volume = AmazonVolumeState(
-                    payload.get("volumeSetting"), payload.get("isMuted")
-                )
+            if serial := _device_serial(payload):
+                setting = payload.get("volumeSetting")
+                muted = payload.get("isMuted")
+                if (setting is not None and not _valid_volume(setting)) or (
+                    muted is not None and not isinstance(muted, bool)
+                ):
+                    _LOGGER.warning("Received malformed volume event")
+                    return
+                volume = AmazonVolumeState(setting, muted)
                 # check if device is part of a cluster
                 self._media_handler.update_cached_device_volume(serial, volume)
                 if volume_device := self._device_handler.devices.get(serial):
@@ -616,6 +749,10 @@ class AmazonEchoApi:
             self._notification_sync_queued = False
         try:
             await self._sync_notifications_locked()
+        except Exception:  # noqa: BLE001
+            # A detached task must not expose unhandled exception details.
+            self._notification_resync_required = True
+            _LOGGER.warning("Notification push sync failed, retrying on next poll")
         finally:
             self._notification_lock.release()
 
@@ -624,16 +761,16 @@ class AmazonEchoApi:
         item_id = payload.get("listItemId")
         event_name = payload.get("eventName")
 
-        if list_id is None or item_id is None or event_name is None:
-            _LOGGER.warning(
-                "Received malformed ItemChange payload: %s", scrub_fields(payload)
-            )
+        if not (
+            _valid_identifier(list_id)
+            and _valid_identifier(item_id)
+            and _valid_identifier(event_name)
+        ):
+            _LOGGER.warning("Received malformed ItemChange payload")
             return
 
-        _LOGGER.debug("Received ItemChange for %s: %s", list_id, event_name)
-
         if event_name not in AmazonListEventType:
-            _LOGGER.warning("Received unsupported list event type: %s", event_name)
+            _LOGGER.warning("Received unsupported list event type")
             return
 
         list_event_type = AmazonListEventType(event_name)
@@ -641,7 +778,10 @@ class AmazonEchoApi:
         items = None
         if list_event_type != AmazonListEventType.DELETED:
             list_items = await self.get_todo_list_items(list_id)
-            items = list_items[item_id]
+            items = list_items.get(item_id)
+            if items is None:
+                _LOGGER.debug("Ignoring list event for missing item")
+                return
 
         list_event = AmazonListEvent(list_id, item_id, list_event_type, items=items)
 
@@ -693,10 +833,10 @@ class AmazonEchoApi:
         provider_id: str,
     ) -> None:
         """Call Alexa.Music.PlaySearchPhrase to play music."""
-        if not (await self._media_handler.music_providers).get(provider_id):
-            raise InvalidInputError(
-                f"{provider_id} is not available as a music provider"
-            )
+        if not _valid_identifier(provider_id) or not (
+            await self._media_handler.music_providers
+        ).get(provider_id):
+            raise InvalidInputError("Requested music provider is not available")
 
         await self._sequence_handler.send_message(
             device, AmazonSequenceType.Music, search_phrase, provider_id
@@ -728,8 +868,8 @@ class AmazonEchoApi:
         info_skill: str,
     ) -> None:
         """Call Info skill."""
-        if info_skill not in ALEXA_INFO_SKILLS:
-            raise InvalidInputError(f"Unsupported info skill: {info_skill}")
+        if not _valid_identifier(info_skill) or info_skill not in ALEXA_INFO_SKILLS:
+            raise InvalidInputError("Unsupported info skill")
         await self._call_alexa_command_per_cluster_member(device, info_skill, "")
 
     async def call_routine(
@@ -740,14 +880,14 @@ class AmazonEchoApi:
         # Routines are not device specific
         # but a device is needed to call them anyway.
         await self._call_alexa_command_per_cluster_member(
-            self._device_handler.devices[self._default_device_serial],
+            await self.get_default_device(),
             AmazonSequenceType.Routines,
             routine_name,
         )
 
     async def set_device_volume(self, device: AmazonDevice, volume: int) -> None:
         """Set device volume."""
-        if not (VOLUME_MIN <= volume <= VOLUME_MAX):
+        if not _valid_volume(volume):
             raise InvalidInputError(
                 f"Volume must be between {VOLUME_MIN} and {VOLUME_MAX}"
             )
@@ -763,9 +903,17 @@ class AmazonEchoApi:
         music_provider_id: str | None = None,
     ) -> None:
         """Call Alexa command per cluster member."""
-        for cluster_member in device.device_cluster_members:
+        members = self._device_handler.devices
+        targets: list[AmazonDevice] | None
+        try:
+            targets = [members[serial] for serial in device.device_cluster_members]
+        except KeyError:
+            targets = None
+        if targets is None:
+            raise InvalidInputError("Device cluster member is unavailable")
+        for target in targets:
             await self._sequence_handler.send_message(
-                self._device_handler.devices[cluster_member],
+                target,
                 message_type,
                 message_body,
                 music_provider_id,
@@ -804,26 +952,22 @@ class AmazonEchoApi:
 
         Raises CannotSetFeature if the operation fails.
         """
-        if not device.endpoint_id:
-            raise CannotSetFeature(
-                f"Device ({device.account_name}) does not have an endpoint ID."
-            )
-
-        instance_text = f" instance: {instance}" if instance else ""
+        if not _valid_identifier(device.endpoint_id):
+            raise CannotSetFeature("Device does not have an endpoint ID.")
+        if not (
+            _valid_identifier(feature_name)
+            and _valid_identifier(operation_name)
+            and (instance is None or instance == "" or _valid_identifier(instance))
+            and _valid_payload(command_payload)
+        ):
+            raise CannotSetFeature("Invalid feature operation parameters.")
         if not (feat := device.features.get(feature_name)) or not (
             feat_instance := feat.get(instance or "")
         ):
-            raise CannotSetFeature(
-                f"Device ({device.account_name}) does not have"
-                f" feature: {feature_name}{instance_text}."
-            )
+            raise CannotSetFeature("Device does not have the requested feature.")
 
         if operation_name not in feat_instance.supported_operations:
-            raise CannotSetFeature(
-                f"Operation: {operation_name} not valid for"
-                f" device ({device.account_name})"
-                f" feature: {feature_name}{instance_text}."
-            )
+            raise CannotSetFeature("Operation not valid for the requested feature.")
 
         await self._feature_handler.set_feature(
             endpoint_id=device.endpoint_id,
@@ -888,7 +1032,7 @@ class AmazonEchoApi:
     async def _emit_todo_event(self, list_event: AmazonListEvent) -> None:
         """Emit todo event to subscribers."""
         if self.on_todo_event.frozen:
-            _LOGGER.debug("Emitting todo event: %s", list_event)
+            _LOGGER.debug("Emitting todo event to subscribers")
             await self.on_todo_event.send(list_event)
 
     async def sync_history_state(self) -> dict[str, AmazonVocalRecord]:
@@ -974,12 +1118,10 @@ class AmazonEchoApi:
         await self._emit_dnd_state_event()
 
     async def _handle_dnd_event(self, payload: dict[str, Any]) -> None:
-        serial = payload.get("dopplerId", {}).get("deviceSerialNumber")
+        serial = _device_serial(payload)
         enabled = payload.get("enabled")
         if not isinstance(enabled, bool):
-            _LOGGER.warning(
-                "Received DND event with no 'enabled' field: %s", scrub_fields(payload)
-            )
+            _LOGGER.warning("Received DND event with no valid 'enabled' field")
             return
         if not serial:
             return

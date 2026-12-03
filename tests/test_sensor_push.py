@@ -506,7 +506,7 @@ async def test_unknown_push_event_is_ignored(
     """Push events of an unknown type are logged and otherwise ignored."""
     await api._http2_push_event_handler("UNKNOWN_EVENT", {})
 
-    assert "Unhandled push event type: UNKNOWN_EVENT" in debug_logs.text
+    assert "Unhandled push event type" in debug_logs.text
 
 
 @pytest.mark.anyio

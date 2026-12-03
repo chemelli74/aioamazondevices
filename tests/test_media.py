@@ -534,7 +534,9 @@ async def test_call_alexa_music_unknown_provider_raises(
     """An unavailable provider is rejected before anything is sent."""
     mock_json_response({ARRAY_WRAPPER: [_music_provider(TEST_MUSIC_PROVIDER_ID)]})
 
-    with pytest.raises(InvalidInputError, match="SPOTIFY is not available"):
+    with pytest.raises(
+        InvalidInputError, match="Requested music provider is not available"
+    ):
         await api.call_alexa_music(
             make_device(TEST_SERIAL_1, media_player_supported=True), "jazz", "SPOTIFY"
         )
