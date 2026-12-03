@@ -6,15 +6,15 @@
 from http import HTTPMethod
 from typing import Any
 
-from yarl import URL
-
 from aioamazondevices.const.http import ARRAY_WRAPPER, REQUEST_AGENT, URI_NEXUS_GRAPHQL
 from aioamazondevices.const.queries import MUTATION_SET_ENDPOINT_FEATURES
 from aioamazondevices.exceptions import CannotSetFeature
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
+from aioamazondevices.security import ALEXA_HOSTS, validate_https_url
 from aioamazondevices.utils import _LOGGER, check_and_log_graphql_errors
 
 OPERATION_NAME = "setEndpointFeatures"
+_MALFORMED_RESPONSE = "Malformed response received setting endpoint feature"
 
 
 class AmazonFeatureHandler:
@@ -61,59 +61,66 @@ class AmazonFeatureHandler:
             }
         ]
 
+        origin = validate_https_url(
+            self._session_state_data.alexa_website_url,
+            allowed_hosts=ALEXA_HOSTS,
+            origin_only=True,
+        )
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_NEXUS_GRAPHQL
-            ),
+            url=origin.joinpath(URI_NEXUS_GRAPHQL),
             input_data=payload,
             json_data=True,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
         )
 
-        response = await self._http_wrapper.response_to_json(raw_resp, "set_feature")
-
-        readable_form = (
-            f"{feature_name}[{instance or ''}].{operation_name} on {endpoint_id}"
-        )
-
-        self._parse_response(response, readable_form)
-
-    def _parse_response(self, response: dict[str, Any], readable_form: str) -> None:
-        """Raise CannotSetFeature if the response reports any error."""
         try:
-            self._check_response(response, readable_form)
-        except (AttributeError, IndexError, TypeError) as exc:
-            raise CannotSetFeature(
-                f"Malformed response received setting {readable_form}: {response}"
-            ) from exc
+            response = await self._http_wrapper.response_to_json(
+                raw_resp, "set_feature"
+            )
+        except ValueError:
+            error = CannotSetFeature(_MALFORMED_RESPONSE)
+        else:
+            self._check_response(response)
+            return
+        raise error
 
-    def _check_response(self, response: dict[str, Any], readable_form: str) -> None:
-        """Raise CannotSetFeature if the response reports any failure."""
+    @staticmethod
+    def _check_response(response: dict[str, Any]) -> None:
+        """Require a successful result without exposing request or response data."""
         if check_and_log_graphql_errors("MUTATION_SET_ENDPOINT_FEATURES", response):
-            raise CannotSetFeature(f"Cannot set {readable_form}.")
+            raise CannotSetFeature("Cannot set endpoint feature")
 
-        if (
-            not (arr := response.get(ARRAY_WRAPPER))
-            or not (data := arr[0].get("data"))
-            or (result := data.get(OPERATION_NAME)) is None
+        arr = response.get(ARRAY_WRAPPER)
+        # Exactly one GraphQL operation was submitted in this request.
+        if not isinstance(arr, list) or len(arr) != 1 or not isinstance(arr[0], dict):
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+        data = arr[0].get("data")
+        if not isinstance(data, dict):
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+        result = data.get(OPERATION_NAME)
+        if not isinstance(result, dict):
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+
+        failures = result.get("errors", [])
+        if not isinstance(failures, list) or not all(
+            isinstance(failure, dict) for failure in failures
         ):
-            raise CannotSetFeature(
-                f"Malformed response received setting {readable_form}: {response}"
-            )
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+        if failures:
+            raise CannotSetFeature("Cannot set endpoint feature")
 
-        if failures := result.get("errors"):
-            messages = "; ".join(
-                f"{failure.get('code', 'Unknown code')}:"
-                f" {failure.get('message', 'no message')}"
-                for failure in failures
-            )
-            raise CannotSetFeature(f"Cannot set {readable_form}: {messages}")
-
-        if not (responses := result.get("featureControlResponses")):
-            raise CannotSetFeature(f"No response received setting {readable_form}")
-
-        for response_details in responses:
-            _LOGGER.debug(
-                "Feature set: %s [%s]", readable_form, response_details.get("code")
-            )
+        responses = result.get("featureControlResponses")
+        if responses is None or responses == []:
+            raise CannotSetFeature("No response received setting endpoint feature")
+        if not isinstance(responses, list):
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+        for details in responses:
+            if not isinstance(details, dict):
+                raise CannotSetFeature(_MALFORMED_RESPONSE)
+            # Only SUCCESS is confirmed by the captured successful responses.
+            if details.get("code") != "SUCCESS":
+                raise CannotSetFeature(
+                    "Endpoint feature operation not confirmed successful"
+                )
+        _LOGGER.debug("Endpoint feature operation succeeded")
