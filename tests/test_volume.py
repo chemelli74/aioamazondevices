@@ -3,6 +3,7 @@
 
 """Tests for setting device volume in AmazonEchoApi."""
 
+import asyncio
 from collections.abc import Callable
 from http import HTTPMethod
 from typing import Any
@@ -17,6 +18,18 @@ from aioamazondevices.structures import AmazonDevice, AmazonVolumeState
 from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2, TEST_SERIAL_GROUP
 
 TEST_VOLUME = 50
+
+
+@pytest.fixture
+def fast_debounce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shrink the debounce window so tests do not wait on real time."""
+    monkeypatch.setattr("aioamazondevices.api.VOLUME_DEBOUNCE_DELAY", 0.01)
+
+
+async def flush_volume(api: AmazonEchoApi) -> None:
+    """Wait for any pending debounced volume send to finish."""
+    tasks = tuple(api._volume_debounce_tasks.values())
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.fixture
@@ -87,6 +100,7 @@ def device_volumes_call(api: AmazonEchoApi) -> object:
     )
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("cached_volume", "expected_amount"),
@@ -109,12 +123,14 @@ async def test_set_device_volume(
     session_request = mock_json_response({})
 
     await api.set_device_volume(make_volume_device(TEST_SERIAL_1), TEST_VOLUME)
+    await flush_volume(api)
 
     assert session_request.await_args_list == [
         speaker_volume_call(api, expected_amount, muted=bool(cached_volume.is_muted))
     ]
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 async def test_set_speaker_group_volume(
     api: AmazonEchoApi,
@@ -130,6 +146,7 @@ async def test_set_speaker_group_volume(
     session_request = mock_json_response({})
 
     await api.set_device_volume(group_of_two, TEST_VOLUME)
+    await flush_volume(api)
 
     assert session_request.await_args_list == [
         speaker_volume_call(api, 20),
@@ -137,8 +154,28 @@ async def test_set_speaker_group_volume(
     ]
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
-@pytest.mark.usefixtures("group_of_two")
+async def test_set_device_volume_discards_superseded_change(
+    api: AmazonEchoApi,
+    make_volume_device: Callable[..., AmazonDevice],
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A change arriving within the window discards the earlier one."""
+    api._media_handler._device_volumes = {TEST_SERIAL_1: AmazonVolumeState(30, False)}
+    session_request = mock_json_response({})
+    device = make_volume_device(TEST_SERIAL_1)
+
+    # Both calls land inside the debounce window, so only the last is sent.
+    await api.set_device_volume(device, 40)
+    await api.set_device_volume(device, TEST_VOLUME)
+    await flush_volume(api)
+
+    assert session_request.await_args_list == [speaker_volume_call(api, 20)]
+
+
+@pytest.mark.usefixtures("fast_debounce", "group_of_two")
+@pytest.mark.anyio
 async def test_set_device_volume_updates_cache(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
@@ -151,8 +188,11 @@ async def test_set_device_volume_updates_cache(
     member = api._device_handler.devices[TEST_SERIAL_1]
     session_request = mock_json_response({})
 
+    # Separate windows, so the first send lands before the second is stepped.
     await api.set_device_volume(member, 40)
+    await flush_volume(api)
     await api.set_device_volume(member, TEST_VOLUME)
+    await flush_volume(api)
 
     assert session_request.await_args_list[-1] == speaker_volume_call(
         api, 10, muted=True
@@ -164,13 +204,15 @@ async def test_set_device_volume_updates_cache(
     }
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 async def test_set_device_volume_failure_updates_group_cache(
     api: AmazonEchoApi,
     group_of_two: AmazonDevice,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
 ) -> None:
-    """The group volume reflects members set before a later request failed."""
+    """A failed send is logged, and the group reflects the members already set."""
     api._media_handler._device_volumes = {
         TEST_SERIAL_1: AmazonVolumeState(30, False),
         TEST_SERIAL_2: AmazonVolumeState(70, False),
@@ -179,9 +221,10 @@ async def test_set_device_volume_failure_updates_group_cache(
     session_request = mock_json_response({})
     session_request.side_effect = [session_request.return_value, CannotConnect]
 
-    with pytest.raises(CannotConnect):
-        await api.set_device_volume(group_of_two, TEST_VOLUME)
+    await api.set_device_volume(group_of_two, TEST_VOLUME)
+    await flush_volume(api)
 
+    assert "Failed to set volume" in debug_logs.text
     assert api._media_handler._device_volumes == {
         TEST_SERIAL_1: AmazonVolumeState(TEST_VOLUME, False),
         TEST_SERIAL_2: AmazonVolumeState(70, False),
@@ -189,6 +232,7 @@ async def test_set_device_volume_failure_updates_group_cache(
     }
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "cached_volumes",
@@ -216,6 +260,7 @@ async def test_set_device_volume_syncs_missing_member(
     )
 
     await api.set_device_volume(make_volume_device(TEST_SERIAL_1), TEST_VOLUME)
+    await flush_volume(api)
 
     assert session_request.await_args_list == [
         device_volumes_call(api),
@@ -223,6 +268,7 @@ async def test_set_device_volume_syncs_missing_member(
     ]
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "cluster_members",
@@ -238,6 +284,7 @@ async def test_set_device_volume_member_still_missing(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
     cluster_members: dict[str, str | None],
 ) -> None:
     """No member is changed when one is missing even after a fresh sync."""
@@ -252,17 +299,20 @@ async def test_set_device_volume_member_still_missing(
         }
     )
 
-    with pytest.raises(ValueError, match=TEST_SERIAL_2):
-        await api.set_device_volume(device, TEST_VOLUME)
+    await api.set_device_volume(device, TEST_VOLUME)
+    await flush_volume(api)
 
     assert session_request.await_args_list == [device_volumes_call(api)]
+    assert "Failed to set volume" in debug_logs.text
 
 
+@pytest.mark.usefixtures("fast_debounce")
 @pytest.mark.anyio
 async def test_set_device_volume_member_without_device_type(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
 ) -> None:
     """A member with no device type cannot be set, so nothing is sent."""
     api._media_handler._device_volumes = dict.fromkeys(
@@ -272,10 +322,11 @@ async def test_set_device_volume_member_without_device_type(
     device.device_cluster_members = {TEST_SERIAL_2: None}
     session_request = mock_json_response({})
 
-    with pytest.raises(ValueError, match=TEST_SERIAL_2):
-        await api.set_device_volume(device, TEST_VOLUME)
+    await api.set_device_volume(device, TEST_VOLUME)
+    await flush_volume(api)
 
     session_request.assert_not_awaited()
+    assert "Failed to set volume" in debug_logs.text
 
 
 @pytest.mark.anyio
@@ -299,3 +350,4 @@ async def test_set_device_volume_out_of_range(
         await api.set_device_volume(make_volume_device(TEST_SERIAL_1), volume)
 
     session_request.assert_not_awaited()
+    assert not api._volume_debounce_tasks
