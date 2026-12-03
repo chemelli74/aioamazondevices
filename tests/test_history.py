@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http import HTTPMethod
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from bs4 import BeautifulSoup
@@ -16,10 +16,15 @@ from yarl import URL
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.http import (
     CSRF_A2Z,
+    REFRESH_ACCESS_TOKEN,
     URI_HISTORY_DATA,
     URI_HISTORY_FRONTEND,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import (
+    CannotAuthenticate,
+    CannotConnect,
+    CannotRetrieveData,
+)
 from aioamazondevices.implementation import history as history_module
 from aioamazondevices.implementation.history import AmazonHistoryHandler
 from aioamazondevices.structures import AmazonVocalRecord
@@ -33,6 +38,7 @@ from .const import (
 )
 
 NEW_CSRF = "new-csrf"
+MARKER = "synthetic-history-marker"
 
 TEST_PERSON = {
     "personId": "amzn1.actor.person.oid.PERSON_ID",
@@ -84,7 +90,14 @@ def csrf_page(
 
     def _csrf_page(html: str) -> AsyncMock:
         session_request = AsyncMock(
-            return_value=(BeautifulSoup(html, "html.parser"), None)
+            return_value=(
+                BeautifulSoup(html, "html.parser"),
+                MagicMock(
+                    url=history_api._session_state_data.retail_site_url.joinpath(
+                        URI_HISTORY_FRONTEND
+                    )
+                ),
+            )
         )
         monkeypatch.setattr(
             history_api._http_wrapper, "session_request", session_request
@@ -219,6 +232,7 @@ async def test_vocal_history_request(
     session_request = mock_json_response({"alexaHistoryRecords": []})
     handler = history_api._history_handler
     handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
     handler._csrf_a2z_refresh_time = datetime.now(UTC)
     week_ago_noon = datetime.now(UTC).replace(
         hour=12, minute=0, second=0, microsecond=0
@@ -253,15 +267,23 @@ async def test_vocal_history_request_warns_on_refresh_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A failed token refresh is logged and the stored token is still used."""
-    mock_json_response({"alexaHistoryRecords": []})
+    request = mock_json_response({"alexaHistoryRecords": []})
     monkeypatch.setattr(
         history_api._http_wrapper, "refresh_data", AsyncMock(return_value=(False, {}))
     )
-    history_api._history_handler._csrf_a2z_refresh_time = datetime.now(UTC)
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC)
 
-    await history_api._history_handler._vocal_history_json()
+    await handler._vocal_history_json()
 
     assert "Access token refresh failed" in caplog.text
+    (call,) = request.await_args_list
+    assert call.kwargs["extended_headers"] == {
+        "Authorization": f"Bearer {TEST_ACCESS_TOKEN}",
+        CSRF_A2Z: TEST_CSRF,
+    }
 
 
 @pytest.mark.anyio
@@ -292,6 +314,7 @@ async def test_csrf_token_is_refreshed_when_stale(
     session_request = csrf_page(_history_page(NEW_CSRF))
     handler = history_api._history_handler
     handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
     handler._csrf_a2z_refresh_time = datetime.now(UTC) - timedelta(hours=13)
 
     await handler._update_vocal_history_token()
@@ -317,3 +340,289 @@ async def test_csrf_token_missing_raises(
 
     with pytest.raises(CannotRetrieveData, match="Cannot find anti-csrftoken-a2z"):
         await history_api._history_handler._update_vocal_history_token()
+
+
+@pytest.mark.anyio
+async def test_history_private_contents_not_logged(
+    history_api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Keep the intended history output but never log its private contents."""
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC)
+    mock_json_response(
+        {
+            "alexaHistoryRecords": [
+                _history_record(
+                    MARKER,
+                    1,
+                    title=MARKER,
+                    subTitle=MARKER,
+                    personsInfo={
+                        "personFirstName": MARKER,
+                        "personType": "ADULT",
+                        "personId": MARKER,
+                    },
+                )
+            ],
+            "previousRequestToken": MARKER,
+        }
+    )
+    records = await history_api.sync_history_state()
+    assert records[MARKER].title == MARKER
+    assert records[MARKER].person_first_name == MARKER
+    assert not hasattr(records[MARKER], "person_id")
+    assert MARKER not in debug_logs.text
+    assert TEST_ACCESS_TOKEN not in debug_logs.text
+    assert TEST_CSRF not in debug_logs.text
+
+
+@pytest.mark.parametrize(
+    "response", [{}, {"alexaHistoryRecords": None}, {"alexaHistoryRecords": {}}]
+)
+@pytest.mark.anyio
+async def test_invalid_history_envelope(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    response: dict[str, Any],
+) -> None:
+    """A malformed envelope is not a successful empty history response."""
+    monkeypatch.setattr(
+        handler, "_vocal_history_json", AsyncMock(return_value=response)
+    )
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon history response"):
+        await handler.get_vocal_history()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"deviceInfo": {}},
+        {"deviceInfo": {"deviceSerialNumber": []}},
+        {"deviceInfo": {"deviceSerialNumber": " "}},
+        {"timestamp": "3"},
+        {"timestamp": True},
+        {"timestamp": -1},
+        {"title": None},
+        {"subTitle": [MARKER]},
+    ],
+)
+@pytest.mark.anyio
+async def test_malformed_record_does_not_hide_valid_history(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    debug_logs: pytest.LogCaptureFixture,
+    fields: dict[str, Any],
+) -> None:
+    """Skip malformed entries, including newer ones, without losing valid data."""
+    valid = _history_record(TEST_SERIAL_1, 1, title=MARKER)
+    malformed = _history_record(TEST_SERIAL_1, 3)
+    malformed.update(fields)
+    monkeypatch.setattr(
+        handler,
+        "_vocal_history_json",
+        AsyncMock(return_value={"alexaHistoryRecords": [valid, None, malformed]}),
+    )
+    assert await handler.get_vocal_history() == {
+        TEST_SERIAL_1: AmazonVocalRecord(
+            timestamp=1,
+            history_type="GENERAL",
+            intent="PlayMusicIntent",
+            title=MARKER,
+            sub_title="Echo Dot",
+        )
+    }
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_history_optional_fields_are_typed(
+    handler: AmazonHistoryHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep optional text fallback without coercing response objects."""
+    record = _history_record(
+        TEST_SERIAL_1,
+        0,
+        utteranceType=[],
+        recordType={},
+        intent=[MARKER],
+        title="",
+        subTitle="",
+        personsInfo={"personFirstName": [MARKER], "personType": 42},
+    )
+    monkeypatch.setattr(
+        handler,
+        "_vocal_history_json",
+        AsyncMock(return_value={"alexaHistoryRecords": [record]}),
+    )
+    assert await handler.get_vocal_history() == {
+        TEST_SERIAL_1: AmazonVocalRecord(
+            timestamp=0,
+            history_type="Unknown",
+            intent="Unknown",
+            title="",
+            sub_title="",
+        )
+    }
+
+
+@pytest.mark.parametrize("value", [None, 42, "", "x y", "x\r\ny", "x\x7f", "é"])
+@pytest.mark.anyio
+async def test_invalid_history_access_header(
+    history_api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    debug_logs: pytest.LogCaptureFixture,
+    value: object,
+) -> None:
+    """Reject unsafe bearer values before the history request."""
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC)
+    history_api._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN] = value
+    request = AsyncMock()
+    monkeypatch.setattr(history_api._http_wrapper, "session_request", request)
+    with pytest.raises(CannotAuthenticate, match="Invalid Amazon history access token"):
+        await handler._vocal_history_json()
+    request.assert_not_awaited()
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_missing_refresh_field_uses_valid_cached_bearer(
+    history_api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """A missing refresh field is reported without exposing a KeyError."""
+    request = mock_json_response({"alexaHistoryRecords": []})
+    monkeypatch.setattr(
+        history_api._http_wrapper,
+        "refresh_data",
+        AsyncMock(side_effect=KeyError(MARKER)),
+    )
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC)
+    await handler._vocal_history_json()
+    (call,) = request.await_args_list
+    assert call.kwargs["extended_headers"]["Authorization"] == (
+        f"Bearer {TEST_ACCESS_TOKEN}"
+    )
+    assert "Access token refresh failed" in debug_logs.text
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.parametrize("value", [" ", "x y", "x&#10;y", "é"])
+@pytest.mark.anyio
+async def test_invalid_csrf_header(
+    history_api: AmazonEchoApi, csrf_page: Callable[[str], AsyncMock], value: str
+) -> None:
+    """Reject invalid CSRF metadata before storing it."""
+    csrf_page(f'<meta name="csrf-token" content="{value}">')
+    handler = history_api._history_handler
+    with pytest.raises(CannotRetrieveData, match="Cannot find anti-csrftoken-a2z"):
+        await handler._update_vocal_history_token()
+    assert not handler._csrf_a2z_token
+    assert handler._csrf_a2z_origin is None
+
+
+@pytest.mark.anyio
+async def test_csrf_cache_invalidated_on_region_change(
+    history_api: AmazonEchoApi, csrf_page: Callable[[str], AsyncMock]
+) -> None:
+    """Never reuse a CSRF value obtained from a different retail origin."""
+    handler = history_api._history_handler
+    csrf_page(_history_page(TEST_CSRF))
+    await handler._update_vocal_history_token()
+    history_api._session_state_data.country_specific_data("https://www.amazon.de")
+    request = csrf_page(_history_page(NEW_CSRF))
+    await handler._update_vocal_history_token()
+    assert handler._csrf_a2z_token == NEW_CSRF
+    assert handler._csrf_a2z_origin == URL("https://www.amazon.de")
+    request.assert_awaited_once_with(
+        method=HTTPMethod.GET,
+        url=URL("https://www.amazon.de").joinpath(URI_HISTORY_FRONTEND),
+    )
+
+
+@pytest.mark.parametrize("age", [timedelta(hours=-1), timedelta(hours=1)])
+@pytest.mark.anyio
+async def test_csrf_invalid_or_future_cache_refetched(
+    history_api: AmazonEchoApi, csrf_page: Callable[[str], AsyncMock], age: timedelta
+) -> None:
+    """Refresh invalid cached values and reject future cache timestamps."""
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF if age < timedelta(0) else ""
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC) - age
+    request = csrf_page(_history_page(NEW_CSRF))
+    await handler._update_vocal_history_token()
+    request.assert_awaited_once()
+    assert handler._csrf_a2z_token == NEW_CSRF
+
+
+@pytest.mark.anyio
+async def test_csrf_cross_origin_response_rejected(
+    history_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token from another allowed regional host cannot seed this cache."""
+    handler = history_api._history_handler
+    monkeypatch.setattr(
+        history_api._http_wrapper,
+        "session_request",
+        AsyncMock(
+            return_value=(
+                BeautifulSoup(_history_page(TEST_CSRF), "html.parser"),
+                MagicMock(url=URL("https://www.amazon.de/history")),
+            )
+        ),
+    )
+    with pytest.raises(CannotRetrieveData, match="Amazon history origin changed"):
+        await handler._update_vocal_history_token()
+    assert handler._csrf_a2z_origin is None
+    assert not handler._csrf_a2z_token
+
+
+@pytest.mark.anyio
+async def test_history_region_change_during_refresh_blocks_post(
+    history_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not send an old CSRF token when the region changes during refresh."""
+    handler = history_api._history_handler
+    handler._csrf_a2z_token = TEST_CSRF
+    handler._csrf_a2z_origin = history_api._session_state_data.retail_site_url.origin()
+    handler._csrf_a2z_refresh_time = datetime.now(UTC)
+
+    async def refresh(_kind: str) -> tuple[bool, dict[str, Any]]:
+        history_api._session_state_data.country_specific_data("https://www.amazon.de")
+        return True, {}
+
+    request = AsyncMock()
+    monkeypatch.setattr(history_api._http_wrapper, "refresh_data", refresh)
+    monkeypatch.setattr(history_api._http_wrapper, "session_request", request)
+    with pytest.raises(CannotRetrieveData, match="Amazon history origin changed"):
+        await handler._vocal_history_json()
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_history_rejects_non_retail_target(
+    history_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not contact a different Amazon service for retail history."""
+    monkeypatch.setattr(
+        type(history_api._session_state_data),
+        "retail_site_url",
+        property(lambda _: URL("https://api.amazon.com")),
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(history_api._http_wrapper, "session_request", request)
+    with pytest.raises(CannotConnect):
+        await history_api._history_handler._vocal_history_json()
+    request.assert_not_awaited()
