@@ -215,8 +215,7 @@ def test_extract_rendering_updates(
         pytest.param(_update(payload=[]), "Malformed push payload", id="bad-payload"),
         pytest.param(
             _update(resource_id="PUSH_SOMETHING_NEW"),
-            f"Unknown HTTP2 push message from device {TEST_SERIAL_1}: "
-            "PUSH_SOMETHING_NEW",
+            "Unknown HTTP2 push message",
             id="unknown-type",
         ),
     ],
@@ -229,17 +228,19 @@ def test_process_rendering_update_rejects(
     assert message in caplog.text
 
 
-def test_process_rendering_update_scrubs_logged_payload(
+def test_process_rendering_update_omits_logged_payload(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Sensitive fields in logged push messages are redacted."""
+    """Push payloads and unknown event types are omitted from logs."""
     update = _update(
         resource_id="PUSH_SOMETHING_NEW",
         payload={**VOLUME_PAYLOAD, "user_id": "secret_user_id"},
     )
 
     assert _process_rendering_update(update) is None
-    assert "[REDACTED]" in caplog.text
+    assert "Unknown HTTP2 push message" in caplog.text
+    assert TEST_SERIAL_1 not in caplog.text
+    assert "PUSH_SOMETHING_NEW" not in caplog.text
     assert "secret_user_id" not in caplog.text
 
 
@@ -474,6 +475,8 @@ async def test_stream_subscriber_error_is_logged(
     await client._stream_and_process()
 
     assert "Error processing push event type <PUSH_VOLUME_CHANGE>" in caplog.text
+    assert "boom" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
     assert on_push_event.await_args_list == [
         call(AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD),
         call(AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD),
@@ -508,7 +511,7 @@ async def test_stream_subscriber_amazon_error_is_logged_without_traceback(
     assert record.levelname == "WARNING"
     assert record.exc_info is None
     assert record.getMessage() == (
-        f"Error processing push event type <PUSH_VOLUME_CHANGE>: {error}"
+        "Error processing push event type <PUSH_VOLUME_CHANGE>"
     )
     assert on_push_event.await_args_list == [
         call(AmazonPushMessage.VolumeChange.value, VOLUME_PAYLOAD),
@@ -761,17 +764,17 @@ async def test_ping_loop_skips_ping_after_disconnect(
         ),
         pytest.param(
             CannotConnect("refresh failed"),
-            (_TaskAction.RECONNECT, "Token refresh failure, retrying in 5 seconds"),
+            (_TaskAction.RECONNECT, "AVS request rejected, retrying in 5 seconds"),
             id="token-refresh-failure",
         ),
         pytest.param(
             httpx.ConnectError("refused"),
-            (_TaskAction.RECONNECT, "(ConnectError: refused), reconnecting in 5"),
+            (_TaskAction.RECONNECT, "HTTP2 connection error, reconnecting in 5"),
             id="connection-error",
         ),
         pytest.param(
             _caused(httpx.ReadError(""), anyio.ClosedResourceError()),
-            (_TaskAction.RECONNECT, "HTTP2 Connection lost (unknown)"),
+            (_TaskAction.RECONNECT, "HTTP2 Connection lost"),
             id="connection-lost",
         ),
         pytest.param(
@@ -1012,3 +1015,284 @@ async def test_cancelled_stop_is_propagated(
     with pytest.raises(asyncio.CancelledError):
         await stop
     task.cancel()
+
+
+@pytest.mark.parametrize("region", [None, 42, "unknown", "eu.example.invalid"])
+@pytest.mark.anyio
+async def test_invalid_avs_region(client: AmazonHTTP2Client, region: object) -> None:
+    """Reject invalid saved regions before creating a connection."""
+    state = client._session_state_data
+    state.login_stored_data["customer_info"] = {"home_region": region}
+    with pytest.raises(CannotConnect):
+        AmazonHTTP2Client(client._http_wrapper, state, client._http2_client)
+
+
+@pytest.mark.anyio
+async def test_missing_avs_customer_info(client: AmazonHTTP2Client) -> None:
+    """Reject malformed saved account data without a raw KeyError."""
+    state = client._session_state_data
+    del state.login_stored_data["customer_info"]
+    with pytest.raises(CannotConnect):
+        AmazonHTTP2Client(client._http_wrapper, state, client._http2_client)
+
+
+@pytest.mark.parametrize(
+    "operation", ["_ping", "_check_avs_site", "_stream_and_process"]
+)
+@pytest.mark.anyio
+async def test_validate_avs_origin_at_request(
+    client: AmazonHTTP2Client, avs_server: AvsServer, operation: str
+) -> None:
+    """A corrupted internal origin cannot receive an authenticated request."""
+    client._avs_directive_site = URL("https://example.invalid")
+    with pytest.raises(CannotConnect):
+        await getattr(client, operation)()
+    assert not avs_server.requests
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://example.invalid",
+        "http://bob-dispatch-prod-eu.amazon.com",
+        "https://bob-dispatch-prod-eu.amazon.com:444",
+        "https://bob-dispatch-prod-eu.amazon.com/path",
+        "https://bob-dispatch-prod-eu.amazon.com?secret=marker",
+        "https://user@bob-dispatch-prod-eu.amazon.com",
+        "https://www.amazon.com",
+        ["invalid"],
+        "",
+    ],
+)
+@pytest.mark.anyio
+async def test_reject_untrusted_avs_endpoint(
+    client: AmazonHTTP2Client, avs_server: AvsServer, endpoint: object
+) -> None:
+    """Reject an invalid advertised endpoint without changing the saved origin."""
+    avs_server.events = httpx.Response(
+        HTTPStatus.OK,
+        headers={"content-type": MULTIPART},
+        content=_multipart(_part({"directive": {"payload": {"endpoint": endpoint}}})),
+    )
+    with pytest.raises(CannotConnect):
+        await client._check_avs_site()
+    assert client._avs_directive_site == AVS_SITE
+    assert len(avs_server.requests) == 1
+    assert avs_server.events.is_closed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"directive": None},
+        {"directive": {"payload": []}},
+        {"directive": {"payload": {"endpoint": str(AVS_SITE)}}},
+    ],
+)
+@pytest.mark.anyio
+async def test_avs_no_site_change(
+    client: AmazonHTTP2Client, avs_server: AvsServer, body: dict[str, Any]
+) -> None:
+    """Malformed envelopes and an unchanged origin do not cause a restart."""
+    avs_server.events = httpx.Response(
+        HTTPStatus.OK,
+        headers={"content-type": MULTIPART},
+        content=_multipart(_part(body)),
+    )
+    await client._check_avs_site()
+    assert client._avs_directive_site == AVS_SITE
+
+
+@pytest.mark.parametrize(
+    ("operation", "endpoint"),
+    [
+        ("_ping", "ping"),
+        ("_check_avs_site", "events"),
+        ("_stream_and_process", "directives"),
+    ],
+)
+@pytest.mark.anyio
+async def test_avs_redirects_disabled(
+    client: AmazonHTTP2Client, avs_server: AvsServer, operation: str, endpoint: str
+) -> None:
+    """Override the injected client's redirect setting for every AVS request."""
+    client._http2_client.follow_redirects = True
+    response = httpx.Response(
+        HTTPStatus.TEMPORARY_REDIRECT, headers={"Location": "https://example.invalid"}
+    )
+    setattr(avs_server, endpoint, response)
+    with pytest.raises(CannotConnect, match="Unexpected AVS redirect"):
+        await getattr(client, operation)()
+    assert len(avs_server.requests) == 1
+    assert response.is_closed
+
+
+@pytest.mark.parametrize("token", [None, 1, "", "x y", "x\r\ny", "x\x7f", "ä"])
+@pytest.mark.anyio
+async def test_malformed_bearer_token(
+    client: AmazonHTTP2Client, avs_server: AvsServer, token: object
+) -> None:
+    """Reject non-string and unsafe header values without a network request."""
+    client._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN] = token
+    with pytest.raises(CannotAuthenticate):
+        await client._ping()
+    assert not avs_server.requests
+
+
+@pytest.mark.anyio
+async def test_site_response_size_limit(
+    client: AmazonHTTP2Client, avs_server: AvsServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Limit total finite response bytes before storing them in the buffer."""
+    monkeypatch.setattr(http2, "_MAX_BUFFER_SIZE", 8)
+    avs_server.events = httpx.Response(
+        HTTPStatus.OK,
+        headers={"content-type": MULTIPART},
+        content=_stream(b"12345", b"6789"),
+    )
+    with pytest.raises(
+        CannotRetrieveData, match="AVS site response exceeded maximum size"
+    ):
+        await client._check_avs_site()
+    assert avs_server.events.is_closed
+
+
+@pytest.mark.parametrize(
+    ("operation", "endpoint"),
+    [("_check_avs_site", "events"), ("_stream_and_process", "directives")],
+)
+@pytest.mark.anyio
+async def test_reject_compressed_avs_response(
+    client: AmazonHTTP2Client, avs_server: AvsServer, operation: str, endpoint: str
+) -> None:
+    """Request identity encoding and reject compressed bodies before reading them."""
+    response = httpx.Response(
+        HTTPStatus.OK,
+        headers={"content-type": MULTIPART, "content-encoding": "gzip"},
+        content=_stream(b"not decoded"),
+    )
+    setattr(avs_server, endpoint, response)
+    with pytest.raises(CannotRetrieveData, match="Unsupported AVS content encoding"):
+        await getattr(client, operation)()
+    assert avs_server.requests[0].headers["Accept-Encoding"] == "identity"
+    assert response.is_closed
+
+
+@pytest.mark.parametrize(
+    ("operation", "endpoint"),
+    [("_ping", "ping"), ("_stream_and_process", "directives")],
+)
+@pytest.mark.anyio
+async def test_avs_unsuccessful_status(
+    client: AmazonHTTP2Client, avs_server: AvsServer, operation: str, endpoint: str
+) -> None:
+    """A server error is not a successful stream or healthy ping."""
+    client._reconnect_attempt = 3
+    response = httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE, content=_stream(b"error"))
+    setattr(avs_server, endpoint, response)
+    with pytest.raises(CannotRetrieveData, match=r"Unexpected AVS .* status"):
+        await getattr(client, operation)()
+    expected_reconnect_attempt = 3
+    assert client._reconnect_attempt == expected_reconnect_attempt
+    assert not client._connected_event.is_set()
+    assert response.is_closed
+
+
+def test_empty_stream_delimiter_rejected() -> None:
+    """An empty boundary must not cause an endless parsing loop."""
+    with pytest.raises(ValueError, match="Missing AVS delimiter"):
+        AvsDirectiveStreamParser(b"")
+
+
+@pytest.mark.parametrize("resource_id", [[], {}, 42])
+def test_non_string_event_type(resource_id: object) -> None:
+    """Unhashable and non-string event types are rejected safely."""
+    assert _process_rendering_update(_update(resourceId=resource_id)) is None
+
+
+def test_malformed_doppler_id_does_not_break_dispatch() -> None:
+    """The transport does not inspect device identifiers for its log output."""
+    payload = {"dopplerId": "synthetic-marker"}
+    assert _process_rendering_update(_update(payload=payload)) == (
+        AmazonPushMessage.VolumeChange.value,
+        payload,
+    )
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError("synthetic-marker"), asyncio.CancelledError()]
+)
+@pytest.mark.anyio
+async def test_failed_connection_signal_clears_flag(
+    client: AmazonHTTP2Client, avs_server: AvsServer, error: BaseException
+) -> None:
+    """A failure or cancellation in the connection signal still closes the stream."""
+    client.on_connected.append(AsyncMock(side_effect=error))
+    client.on_connected.freeze()
+    avs_server.set_stream(_open_stream())
+    with pytest.raises(type(error)):
+        await client._stream_and_process()
+    assert not client._connected_event.is_set()
+    assert avs_server.directives.is_closed
+
+
+@pytest.mark.anyio
+async def test_stop_within_single_chunk(
+    client: AmazonHTTP2Client, avs_server: AvsServer
+) -> None:
+    """Do not dispatch additional parts after a stop within a buffered chunk."""
+    handler = AsyncMock(side_effect=lambda *_: client._stop_event.set())
+    client.on_push_event.append(handler)
+    client.on_push_event.freeze()
+    part = _part(_directive(_update()))
+    avs_server.set_stream(_stream(_multipart(part, part)))
+    await client._stream_and_process()
+    handler.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_repeated_immediate_reconnects_are_throttled(
+    client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow one immediate restart, then enforce the regular backoff."""
+    monkeypatch.setattr(http2, "HTTP2_RECONNECT_DELAY", 0.001)
+    run_tasks = AsyncMock(
+        side_effect=[
+            _TaskAction.RECONNECT_IMMEDIATE,
+            _TaskAction.RECONNECT_IMMEDIATE,
+            _TaskAction.STOP,
+        ]
+    )
+    monkeypatch.setattr(client, "_run_tasks", run_tasks)
+    await client._orchestrate_tasks()
+    assert run_tasks.await_args_list == [call(0.001), call(0.001), call(0.002)]
+
+
+@pytest.mark.anyio
+async def test_avs_exception_logs_exclude_details(
+    client: AmazonHTTP2Client,
+    avs_directives: AsyncMock,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Never include exception strings or traceback data in transport logs."""
+    for error in (
+        CannotAuthenticate("synthetic-marker"),
+        httpx.ConnectError("synthetic-marker"),
+        httpx.DecodingError("synthetic-marker"),
+        ValueError("synthetic-marker"),
+    ):
+        avs_directives.side_effect = error
+        await client._run_tasks(5)
+    assert "synthetic-marker" not in debug_logs.text
+    assert all(record.exc_info is None for record in debug_logs.records)
+
+
+@pytest.mark.anyio
+async def test_avs_request_ignores_client_default_auth(
+    client: AmazonHTTP2Client, avs_server: AvsServer
+) -> None:
+    """The injected client's default authentication must not replace the bearer."""
+    client._http2_client.auth = httpx.BasicAuth("test-user", TEST_ACCESS_TOKEN)
+    await client._ping()
+    (request,) = avs_server.requests
+    assert request.headers["Authorization"] == f"Bearer {TEST_ACCESS_TOKEN}"

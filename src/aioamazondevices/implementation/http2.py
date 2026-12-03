@@ -17,7 +17,6 @@ import orjson
 from aiosignal import Signal
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated
-from yarl import URL
 
 from aioamazondevices.const.http import (
     HTTP2_DIRECTIVES_VERSION,
@@ -26,7 +25,6 @@ from aioamazondevices.const.http import (
     REFRESH_ACCESS_TOKEN,
 )
 from aioamazondevices.exceptions import (
-    AmazonError,
     AVSStreamEndedUnexpectedly,
     CannotAuthenticate,
     CannotConnect,
@@ -34,14 +32,13 @@ from aioamazondevices.exceptions import (
     UpdatedAVSSite,
 )
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
+from aioamazondevices.security import AVS_HOSTS, validate_https_url
 from aioamazondevices.structures import AmazonPushMessage
 from aioamazondevices.utils import (
     _LOGGER,
     get_deepest_cause,
-    get_innermost_frame,
     http2_extract_json_from_part,
     http2_parse_boundary_delimiter,
-    scrub_fields,
 )
 
 _HTTP2_TASK_AVS_MAIN = "aioamazondevices-avs-main"
@@ -51,6 +48,14 @@ _MAX_BUFFER_SIZE = 512 * 1024  # 512 KB
 _PING_INTERVAL = 280
 # How long to wait for the stream to open before the ping loop retries.
 _OPEN_TIMEOUT = 30
+_MAX_RECONNECT_ATTEMPT = 10
+_AUTH_FAILURE_STATUSES = frozenset(
+    {
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
+        HTTPStatus.UNAUTHORIZED,
+    }
+)
 
 
 def _extract_rendering_updates(
@@ -60,13 +65,11 @@ def _extract_rendering_updates(
     try:
         updates_nodes = chunk_json["directive"]["payload"]["renderingUpdates"]
     except (KeyError, TypeError):
-        _LOGGER.warning("Malformed directive payload: %s", scrub_fields(chunk_json))
+        _LOGGER.warning("Malformed directive payload")
         return None
 
     if not isinstance(updates_nodes, list):
-        _LOGGER.warning(
-            "Malformed renderingUpdates payload: %s", scrub_fields(updates_nodes)
-        )
+        _LOGGER.warning("Malformed renderingUpdates payload")
         return None
 
     return updates_nodes
@@ -82,49 +85,31 @@ def _process_rendering_update(
 ) -> tuple[str, dict[str, Any]] | None:
     """Process a single rendering update node."""
     if not isinstance(rendering_update, dict):
-        _LOGGER.warning(
-            "Malformed rendering update node: %s", scrub_fields(rendering_update)
-        )
+        _LOGGER.warning("Malformed rendering update node")
         return None
 
     push_event_type = rendering_update.get("resourceId")
     if rendering_update.get("route") == "EventBus:AlexaMobile::FDAL":
         push_event_type = AmazonPushMessage.SmartHome.value
-    if not push_event_type:
-        _LOGGER.warning(
-            "Missing resourceId in update node: %s", scrub_fields(rendering_update)
-        )
+    if not isinstance(push_event_type, str) or not push_event_type:
+        _LOGGER.warning("Missing resourceId or invalid resourceId in update node")
         return None
 
     resource_metadata = rendering_update.get("resourceMetadata")
     if not isinstance(resource_metadata, dict):
-        _LOGGER.warning(
-            "Malformed resourceMetadata: %s", scrub_fields(rendering_update)
-        )
+        _LOGGER.warning("Malformed resourceMetadata")
         return None
 
     payload = resource_metadata.get("payload")
     if not isinstance(payload, dict):
-        _LOGGER.warning("Malformed push payload: %s", scrub_fields(rendering_update))
+        _LOGGER.warning("Malformed push payload")
         return None
-
-    doppler_id = payload.get("dopplerId") or {}
-    device_serial = doppler_id.get("deviceSerialNumber")
 
     if not _is_known_event_type(push_event_type):
-        _LOGGER.warning(
-            "Unknown HTTP2 push message from device %s: %s\n\n%s",
-            device_serial,
-            push_event_type,
-            scrub_fields(rendering_update),
-        )
+        _LOGGER.warning("Unknown HTTP2 push message")
         return None
 
-    _LOGGER.debug(
-        "Detected push event type <%s> on device <%s>",
-        push_event_type,
-        device_serial,
-    )
+    _LOGGER.debug("Detected push event type <%s>", push_event_type)
     return push_event_type, payload
 
 
@@ -133,14 +118,16 @@ class AvsDirectiveStreamParser:
 
     def __init__(self, boundary: bytes) -> None:
         """Create AVS Directive stream parser."""
+        if not boundary:
+            raise ValueError("Missing AVS delimiter")
         self._boundary = boundary
         self._buffer = bytearray()
 
     def feed(self, chunk: bytes) -> list[bytes]:
         """Feed received input into buffer and parse."""
-        self._buffer.extend(chunk)
-        if len(self._buffer) > _MAX_BUFFER_SIZE:
+        if len(self._buffer) + len(chunk) > _MAX_BUFFER_SIZE:
             raise BufferError("buffer exceeded")
+        self._buffer.extend(chunk)
 
         parts: list[bytes] = []
         while True:
@@ -176,10 +163,13 @@ class AmazonHTTP2Client:
 
         self._http2_client = httpx_client
 
-        region = self._session_state_data.login_stored_data["customer_info"][
-            "home_region"
-        ]
-        self._avs_directive_site = URL(HTTP2_SITE.format(region=region))
+        customer = self._session_state_data.login_stored_data.get("customer_info")
+        region = customer.get("home_region") if isinstance(customer, dict) else None
+        if not isinstance(region, str):
+            raise CannotConnect("Invalid Amazon AVS region")
+        self._avs_directive_site = validate_https_url(
+            HTTP2_SITE.format(region=region), allowed_hosts=AVS_HOSTS, origin_only=True
+        )
 
         self.on_push_event: Signal[str, dict[str, Any]] = Signal(self)
         # sent when the stream first opens, so state fetched before it can be refreshed
@@ -227,7 +217,7 @@ class AmazonHTTP2Client:
                     if (t := asyncio.current_task()) and t.cancelling():
                         raise
                 except Exception:  # noqa: BLE001
-                    _LOGGER.exception("Error while stopping http2 processing")
+                    _LOGGER.warning("Error while stopping http2 processing")
                 finally:
                     self._run_task = None
 
@@ -240,10 +230,12 @@ class AmazonHTTP2Client:
         """
         self._reconnect_attempt = 0
         self._has_connected = False
+        immediate_restart = False
         while not self._stop_event.is_set():
             # exponential backoff with a max of 10 minutes between reconnect attempts
             # the backoff resets after a successful ping
-            delay = min(HTTP2_RECONNECT_DELAY * (2**self._reconnect_attempt), 600)
+            attempt = min(self._reconnect_attempt, _MAX_RECONNECT_ATTEMPT)
+            delay = min(HTTP2_RECONNECT_DELAY * (2**attempt), 600)
             action = await self._run_tasks(delay)
 
             if action == _TaskAction.STOP:
@@ -252,15 +244,16 @@ class AmazonHTTP2Client:
                 if self._on_reauth_required:
                     await self._on_reauth_required()
                 break
-            if action == _TaskAction.RECONNECT:
-                with contextlib.suppress(TimeoutError):
-                    # wait to see if _stop_event is set during delay rather than
-                    # simple sleep.  This means it will stop immediately once set
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                if self._stop_event.is_set():
-                    break
-                self._reconnect_attempt += 1
-            # RECONNECT_IMMEDIATE: just loop back, no sleep, no backoff increment
+            if action == _TaskAction.RECONNECT_IMMEDIATE and not immediate_restart:
+                immediate_restart = True
+                continue
+            # Repeated immediate restarts are throttled by the normal backoff.
+            immediate_restart = False
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            if self._stop_event.is_set():
+                break
+            self._reconnect_attempt = min(attempt + 1, _MAX_RECONNECT_ATTEMPT)
 
     async def _run_tasks(self, delay: float) -> _TaskAction:
         """Run stream and ping tasks until stopped or an unhandled exception occurs."""
@@ -276,12 +269,8 @@ class AmazonHTTP2Client:
         except* UpdatedAVSSite:
             _LOGGER.debug("AVS site updated, restarting stream immediately")
 
-        except* CannotAuthenticate as auth_exc_group:
-            for auth_exc in auth_exc_group.exceptions:
-                _LOGGER.warning(
-                    "HTTP2 auth failure",
-                    exc_info=(type(auth_exc), auth_exc, auth_exc.__traceback__),
-                )
+        except* CannotAuthenticate:
+            _LOGGER.warning("HTTP2 auth failure")
             reauth = True
 
         except* AVSStreamEndedUnexpectedly:
@@ -304,48 +293,26 @@ class AmazonHTTP2Client:
                     continue
 
                 if isinstance(conn_exc, CannotConnect):
-                    # Only raised from session_request, which has already logged
-                    # a warning/error with the real cause before this point.
-                    _LOGGER.debug(
-                        "Token refresh failure, retrying in %s seconds",
-                        delay,
-                    )
+                    _LOGGER.debug("AVS request rejected, retrying in %s seconds", delay)
                     continue
                 root = get_deepest_cause(conn_exc)
                 if not self.is_informative(conn_exc, root):
-                    # If the root cause has no message, this is a connection drop
                     _LOGGER.debug(
-                        "HTTP2 Connection lost (%s), reconnecting in %s seconds",
-                        get_innermost_frame(conn_exc),
-                        delay,
+                        "HTTP2 Connection lost, reconnecting in %s seconds", delay
                     )
                     continue
                 _LOGGER.warning(
-                    "HTTP2 connection error in %s (%s: %s), reconnecting in %s seconds",
-                    get_innermost_frame(conn_exc),
-                    type(root).__name__,
-                    root,
-                    delay,
+                    "HTTP2 connection error, reconnecting in %s seconds", delay
                 )
 
             reconnect = not shutting_down
 
-        except* httpx.HTTPError as http_eg:
-            for http_exc in http_eg.exceptions:
-                _LOGGER.warning(
-                    "HTTP2 error detected, reconnecting in %s seconds",
-                    delay,
-                    exc_info=(type(http_exc), http_exc, http_exc.__traceback__),
-                )
+        except* httpx.HTTPError:
+            _LOGGER.warning("HTTP2 error detected, reconnecting in %s seconds", delay)
             reconnect = True
 
-        except* Exception as eg:  # noqa: BLE001
-            for exc in eg.exceptions:
-                _LOGGER.warning(
-                    "HTTP2 failure, reconnecting in %s seconds",
-                    delay,
-                    exc_info=(type(exc), exc, exc.__traceback__),
-                )
+        except* Exception:  # noqa: BLE001
+            _LOGGER.warning("HTTP2 failure, reconnecting in %s seconds", delay)
             reconnect = True
 
         if reauth:
@@ -385,6 +352,37 @@ class AmazonHTTP2Client:
         )
         return not server_goaway
 
+    def _avs_url(self, *parts: str) -> str:
+        """Validate the AVS origin immediately before building a request."""
+        site = validate_https_url(
+            self._avs_directive_site, allowed_hosts=AVS_HOSTS, origin_only=True
+        )
+        return str(site.joinpath(*parts))
+
+    @staticmethod
+    def _check_avs_status(response: httpx.Response, operation: str) -> None:
+        """Reject authentication failures and HTTP redirects without raw details."""
+        if response.status_code in _AUTH_FAILURE_STATUSES:
+            raise CannotAuthenticate(f"{operation} returned {response.status_code}")
+        if response.is_redirect:
+            raise CannotConnect("Unexpected AVS redirect")
+
+    @staticmethod
+    def _check_encoding(response: httpx.Response) -> None:
+        """Reject compressed bodies before decoding to bound memory use."""
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise CannotRetrieveData("Unsupported AVS content encoding")
+
+    async def _read_site_response(self, response: httpx.Response) -> bytes:
+        """Read the finite site response with a total size limit."""
+        self._check_encoding(response)
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > _MAX_BUFFER_SIZE:
+                raise CannotRetrieveData("AVS site response exceeded maximum size")
+            body.extend(chunk)
+        return bytes(body)
+
     async def _check_avs_site(self) -> None:
         """Check the AVS site by sending a test event.
 
@@ -392,9 +390,7 @@ class AmazonHTTP2Client:
         so if we get a response from the wrong site attempt to extract
         the correct site from the response and update it for future requests.
         """
-        url = str(
-            self._avs_directive_site.joinpath(f"v{HTTP2_DIRECTIVES_VERSION}", "events")
-        )
+        url = self._avs_url(f"v{HTTP2_DIRECTIVES_VERSION}", "events")
 
         metadata = {
             "context": [],
@@ -412,28 +408,29 @@ class AmazonHTTP2Client:
             "metadata": (None, orjson.dumps(metadata), "application/json"),
         }
 
-        response = await self._http2_client.post(
+        async with self._http2_client.stream(
+            "POST",
             url,
-            headers={"Authorization": f"Bearer {self._get_bearer_token()}"},
+            headers={
+                "Authorization": f"Bearer {self._get_bearer_token()}",
+                "Accept-Encoding": "identity",
+            },
             files=files,
             timeout=httpx.Timeout(30),
-        )
-        _LOGGER.debug(
-            "AVS response [status %s]: %s", response.status_code, response.text
-        )
-
-        if response.status_code == HTTPStatus.NO_CONTENT:
-            # If the AVS site is correct, we should get an empty response
-            return
-
-        _LOGGER.debug("Attempting to extract AVS site from response body")
-
-        boundary = http2_parse_boundary_delimiter(
-            response.headers.get("content-type", "")
-        )
+            follow_redirects=False,
+            auth=None,
+        ) as response:
+            _LOGGER.debug("AVS response status: %s", response.status_code)
+            self._check_avs_status(response, "Site check")
+            if response.status_code == HTTPStatus.NO_CONTENT:
+                return
+            boundary = http2_parse_boundary_delimiter(
+                response.headers.get("content-type", "")
+            )
+            body = await self._read_site_response(response)
 
         parser = AvsDirectiveStreamParser(boundary)
-        parts = parser.feed(response.content)
+        parts = parser.feed(body)
         chunk_json = next(
             (http2_extract_json_from_part(p) for p in parts if p),
             None,
@@ -442,13 +439,18 @@ class AmazonHTTP2Client:
             _LOGGER.warning("Could not extract JSON from SynchronizeState response")
             return
 
-        site = chunk_json.get("directive", {}).get("payload", {}).get("endpoint")
-        if not site:
+        directive = chunk_json.get("directive")
+        payload = directive.get("payload") if isinstance(directive, dict) else None
+        site = payload.get("endpoint") if isinstance(payload, dict) else None
+        if site is None:
             _LOGGER.warning("Could not extract AVS site from SynchronizeState response")
             return
 
-        self._avs_directive_site = URL(site)
-        _LOGGER.debug("Updated AVS directive site: %s", site)
+        target = validate_https_url(site, allowed_hosts=AVS_HOSTS, origin_only=True)
+        if target == self._avs_directive_site:
+            return
+        self._avs_directive_site = target
+        _LOGGER.debug("Updated AVS directive site")
         raise UpdatedAVSSite
 
     async def _get_avs_directives(self) -> None:
@@ -470,36 +472,24 @@ class AmazonHTTP2Client:
         """Open stream and process incoming directives."""
         _LOGGER.debug("Starting AVS Directives stream")
 
-        url = str(
-            self._avs_directive_site.joinpath(
-                f"v{HTTP2_DIRECTIVES_VERSION}", "directives"
-            )
-        )
-        _LOGGER.debug("Connecting to AVS directives site %s", url)
+        url = self._avs_url(f"v{HTTP2_DIRECTIVES_VERSION}", "directives")
         async with self._http2_client.stream(
             "GET",
             url,
             headers={
                 "Authorization": f"Bearer {self._get_bearer_token()}",
                 "Accept": "multipart/related",
-                "Accept-Encoding": "gzip",
+                "Accept-Encoding": "identity",
             },
             timeout=httpx.Timeout(None),
+            follow_redirects=False,
+            auth=None,
         ) as response:
-            _LOGGER.debug(
-                "AVS Directives response status: %s [%s]",
-                response.status_code,
-                response.http_version,
-            )
-
-            if response.status_code in (
-                HTTPStatus.FORBIDDEN,
-                HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
-                HTTPStatus.UNAUTHORIZED,
-            ):
-                raise CannotAuthenticate(
-                    f"Directives stream returned {response.status_code}"
-                )
+            _LOGGER.debug("AVS Directives response status: %s", response.status_code)
+            self._check_avs_status(response, "Directives stream")
+            if response.status_code != HTTPStatus.OK:
+                raise CannotRetrieveData("Unexpected AVS stream status")
+            self._check_encoding(response)
 
             boundary = http2_parse_boundary_delimiter(
                 response.headers.get("content-type", "")
@@ -508,19 +498,21 @@ class AmazonHTTP2Client:
             # Stream confirmed open — allow the ping loop to start firing.
             self._connected_event.set()
 
-            signal = self.on_reconnected if self._has_connected else self.on_connected
-            if signal.frozen:
-                await signal.send()
-            self._has_connected = True
-
-            avs_stream_parser = AvsDirectiveStreamParser(boundary)
-
             try:
+                signal = (
+                    self.on_reconnected if self._has_connected else self.on_connected
+                )
+                if signal.frozen:
+                    await signal.send()
+                self._has_connected = True
+                avs_stream_parser = AvsDirectiveStreamParser(boundary)
                 async for chunk in response.aiter_bytes():
                     if self._stop_event.is_set():
                         break
 
                     for part in avs_stream_parser.feed(chunk):
+                        if self._stop_event.is_set():
+                            break
                         await self._handle_part(part)
             except BufferError:
                 _LOGGER.error("Buffer exceeded maximum size, forcing reconnect")
@@ -549,25 +541,16 @@ class AmazonHTTP2Client:
         for rendering_update in rendering_updates:
             result = _process_rendering_update(rendering_update)
             if result is None:
-                _LOGGER.debug(
-                    "Failed to process rendering update: %s",
-                    scrub_fields(rendering_update),
-                )
+                _LOGGER.debug("Failed to process rendering update")
                 continue
             push_event_type, payload = result
             try:
                 await self.on_push_event.send(push_event_type, payload)
             except asyncio.CancelledError:
                 raise
-            except AmazonError as err:
-                _LOGGER.warning(
-                    "Error processing push event type <%s>: %s", push_event_type, err
-                )
             except Exception:  # noqa: BLE001
-                _LOGGER.exception(
-                    "Error processing push event type <%s>: %s",
-                    push_event_type,
-                    payload,
+                _LOGGER.warning(
+                    "Error processing push event type <%s>", push_event_type
                 )
 
     async def _ping_loop(self) -> None:
@@ -602,32 +585,27 @@ class AmazonHTTP2Client:
             self._stop_event.set()
             return
 
-        response = await self._http2_client.post(
-            str(self._avs_directive_site / "ping"),
+        async with self._http2_client.stream(
+            "POST",
+            self._avs_url("ping"),
             headers={"Authorization": f"Bearer {self._get_bearer_token()}"},
             timeout=httpx.Timeout(30),
-        )
-        _LOGGER.debug("HTTP2: Ping -> %s", response.status_code)
-
-        if response.status_code in (
-            HTTPStatus.FORBIDDEN,
-            HTTPStatus.PROXY_AUTHENTICATION_REQUIRED,
-            HTTPStatus.UNAUTHORIZED,
-        ):
-            raise CannotAuthenticate(
-                f"Ping returned {response.status_code}; check credentials and region"
-            )
+            follow_redirects=False,
+            auth=None,
+        ) as response:
+            _LOGGER.debug("HTTP2: Ping -> %s", response.status_code)
+            self._check_avs_status(response, "Ping")
+            if not response.is_success:
+                raise CannotRetrieveData("Unexpected AVS ping status")
 
         # Reset backoff after healthy ping
         self._reconnect_attempt = 0
 
     def _get_bearer_token(self) -> str:
         """Return the current access token."""
-        if not (
-            token := self._session_state_data.login_stored_data.get(
-                REFRESH_ACCESS_TOKEN
-            )
-        ):
-            _LOGGER.error("No access token available")
+        token = self._session_state_data.login_stored_data.get(REFRESH_ACCESS_TOKEN)
+        if not isinstance(token, str) or not token or not token.isascii():
             raise CannotAuthenticate("No access token available")
-        return str(token)
+        if not token.isprintable() or " " in token:
+            raise CannotAuthenticate("Invalid Amazon access token")
+        return token
