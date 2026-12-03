@@ -9,6 +9,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from http import HTTPMethod, HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from typing import Any, cast
 
 from bs4 import BeautifulSoup, Tag
@@ -33,12 +34,68 @@ from .const.http import (
 )
 from .exceptions import (
     CannotAuthenticate,
+    CannotConnect,
     CannotRegisterDevice,
+    CannotRetrieveData,
     MissingCountryError,
     WrongMethod,
 )
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
-from .utils import _LOGGER, obfuscate_email, scrub_fields
+from .security import (
+    ALEXA_HOSTS,
+    RETAIL_HOSTS,
+    validate_cookie_domain,
+    validate_hostname,
+    validate_https_url,
+)
+from .utils import _LOGGER
+
+_RETURN_URL = URL("https://www.amazon.com/ap/maplanding")
+_AUTH_CODE = "openid.oa2.authorization_code"
+
+
+def _required_text(value: object) -> str:
+    """Return a nonempty string, without exposing malformed data."""
+    if not isinstance(value, str):
+        raise TypeError("Invalid Amazon response field")
+    if not value.strip():
+        raise ValueError("Invalid Amazon response field")
+    return value
+
+
+def _parse_cookie_list(value: object) -> dict[str, str]:
+    """Validate cookie entries before using or storing them."""
+    if not isinstance(value, list):
+        raise TypeError("Invalid Amazon cookie list")
+    cookies: dict[str, str] = {}
+    for entry in value:
+        name = _required_text(entry["Name"])
+        content = entry["Value"]
+        if not isinstance(content, str):
+            raise TypeError("Invalid Amazon cookie value")
+        cookies[name] = content.replace('"', "")
+    # Validate cookie syntax before changing the live jar.
+    checked: SimpleCookie = SimpleCookie()
+    for name, content in cookies.items():
+        checked[name] = content
+    return cookies
+
+
+def _login_form(soup: BeautifulSoup) -> Tag | None:
+    """Select the same form for field detection and submission."""
+    form = soup.find("form", {"name": "signIn"}) or soup.find("form")
+    return form if isinstance(form, Tag) else None
+
+
+def _validate_login_url(value: URL) -> URL:
+    """Limit credentials and authorization responses to retail hosts."""
+    try:
+        url = validate_https_url(value, allowed_hosts=RETAIL_HOSTS)
+    except CannotConnect:
+        url = None
+    if url is None:
+        raise CannotAuthenticate("Untrusted Amazon login URL")
+    return url
 
 
 class AmazonLogin:
@@ -95,7 +152,7 @@ class AmazonLogin:
         code_challenge = self._create_s256_code_challenge(code_verifier)
 
         oauth_params = {
-            "openid.return_to": "https://www.amazon.com/ap/maplanding",
+            "openid.return_to": str(_RETURN_URL),
             "openid.oa2.code_challenge_method": "S256",
             "openid.assoc_handle": "amzn_dp_project_dee_ios",
             "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
@@ -115,13 +172,13 @@ class AmazonLogin:
         }
 
         url = URL.joinpath(self._session_state_data.retail_site_url, URI_SIGNIN)
-        return url.with_query(oauth_params)
+        return _validate_login_url(url.with_query(oauth_params))
 
     def _get_inputs_from_soup(self, soup: BeautifulSoup) -> dict[str, str]:
         """Extract hidden form input fields from a Amazon login page."""
-        form = soup.find("form", {"name": "signIn"}) or soup.find("form")
+        form = _login_form(soup)
 
-        if not isinstance(form, Tag):
+        if form is None:
             raise CannotAuthenticate("Unable to find form in login response")
 
         inputs: dict[str, str] = {}
@@ -138,32 +195,41 @@ class AmazonLogin:
         self, soup: BeautifulSoup, base_url: URL
     ) -> tuple[str, URL]:
         """Extract URL and method for the next request."""
-        _LOGGER.debug("Get request data from HTML source")
-        form = soup.find("form", {"name": "signIn"}) or soup.find("form")
-        if isinstance(form, Tag):
+        form = _login_form(soup)
+        if form is not None:
             method = form.get("method")
-            url = form.get("action")
-            if isinstance(method, str) and isinstance(url, str):
-                # Form action may be relative to the page it was served from
-                return method, base_url.join(URL(url))
+            action = form.get("action")
+            if isinstance(method, str) and isinstance(action, str):
+                if method.lower() != "post" or not action.strip():
+                    raise CannotAuthenticate("Invalid Amazon login form")
+                base_url = _validate_login_url(base_url)
+                try:
+                    target = base_url.join(URL(action))
+                except ValueError:
+                    target = None
+                if target is not None:
+                    return "post", _validate_login_url(target)
         raise CannotAuthenticate("Unable to extract form data from response")
 
     def _check_login_error(self, soup: BeautifulSoup) -> None:
-        """Raise if the login page reports an error (wrong email, OTP, etc.)."""
+        """Reject login errors without exposing server-controlled text."""
         for box_id in ("auth-error-message-box", "auth-warning-message-box"):
-            if box := soup.find(id=box_id):
-                message = " ".join(box.get_text().split())
-                _LOGGER.debug("Login error reported by Amazon: %s", message)
-                raise CannotAuthenticate(message)
+            if soup.find(id=box_id):
+                raise CannotAuthenticate("Amazon rejected login credentials or OTP")
 
     def _extract_code_from_url(self, url: URL) -> str:
-        """Extract the access token from url query after login."""
-        code: str | None = url.query.get("openid.oa2.authorization_code")
-        if code is None:
+        """Extract a single nonempty code from the configured OAuth callback."""
+        url = _validate_login_url(url)
+        if url.origin() != _RETURN_URL.origin() or url.raw_path != _RETURN_URL.raw_path:
             raise CannotAuthenticate(
-                f"Unable to extract authorization code from url: {url}"
+                "Unable to extract authorization code from callback"
             )
-        return code
+        codes = url.query.getall(_AUTH_CODE, [])
+        if len(codes) != 1 or not codes[0].strip():
+            raise CannotAuthenticate(
+                "Unable to extract authorization code from callback"
+            )
+        return codes[0]
 
     async def _register_device(
         self,
@@ -209,65 +275,67 @@ class AmazonLogin:
             ],
         }
 
-        _, raw_resp = await self._http_wrapper.session_request(
-            method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.global_amazon_api_url, URI_REGISTER
-            ),
-            input_data=body,
-            json_data=True,
-        )
-        resp_json = await self._http_wrapper.response_to_json(raw_resp, "register")
-
-        if raw_resp.status != HTTPStatus.OK:
-            msg = resp_json["response"]["error"]["message"]
-            _LOGGER.error(
-                "Cannot register device for %s: %s",
-                obfuscate_email(self._session_state_data.login_email),
-                msg,
+        try:
+            _, raw_resp = await self._http_wrapper.session_request(
+                method=HTTPMethod.POST,
+                url=URL.joinpath(
+                    self._session_state_data.global_amazon_api_url, URI_REGISTER
+                ),
+                input_data=body,
+                json_data=True,
             )
-            raise CannotRegisterDevice(
-                f"{await self._http_wrapper.http_phrase_error(raw_resp.status)}: {msg}"
-            )
+        except CannotRetrieveData:
+            raw_resp = None
+        if raw_resp is None or raw_resp.status != HTTPStatus.OK:
+            raise CannotRegisterDevice("Amazon device registration failed")
+        try:
+            resp_json = await self._http_wrapper.response_to_json(raw_resp, "register")
+            login_data = self._parse_registration_response(resp_json)
+        except (KeyError, TypeError, ValueError, OverflowError, CookieError):
+            login_data = None
+        if login_data is None:
+            raise CannotRegisterDevice("Invalid Amazon registration response")
+        return login_data
 
-        success_response = resp_json["response"]["success"]
-
-        tokens = success_response["tokens"]
-        adp_token = tokens["mac_dms"]["adp_token"]
-        device_private_key = tokens["mac_dms"]["device_private_key"]
-        store_authentication_cookie = tokens["store_authentication_cookie"]
-        access_token = tokens["bearer"]["access_token"]
-        refresh_token = tokens["bearer"]["refresh_token"]
-        expires_s = int(tokens["bearer"]["expires_in"])
-        expires = (datetime.now(UTC) + timedelta(seconds=expires_s)).timestamp()
-
-        extensions = success_response["extensions"]
+    @staticmethod
+    def _parse_registration_response(response: dict[str, Any]) -> dict[str, Any]:
+        """Extract the existing login-data format from a validated response."""
+        success = response["response"]["success"]
+        tokens = success["tokens"]
+        bearer = tokens["bearer"]
+        mac_dms = tokens["mac_dms"]
+        store_auth = tokens["store_authentication_cookie"]
+        _required_text(store_auth["cookie"])
+        expires_s = int(bearer["expires_in"])
+        if expires_s <= 0:
+            raise ValueError("Invalid Amazon token expiration")
+        extensions = success["extensions"]
         device_info = extensions["device_info"]
         customer_info = extensions["customer_info"]
-
-        website_cookies = {}
-        for cookie in tokens["website_cookies"]:
-            website_cookies[cookie["Name"]] = cookie["Value"].replace(r'"', r"")
-
-        login_data = {
-            "adp_token": adp_token,
-            "device_private_key": device_private_key,
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "expires": expires,
-            "website_cookies": website_cookies,
-            "store_authentication_cookie": store_authentication_cookie,
+        _required_text(device_info["device_serial_number"])
+        _required_text(customer_info["home_region"])
+        return {
+            "adp_token": _required_text(mac_dms["adp_token"]),
+            "device_private_key": _required_text(mac_dms["device_private_key"]),
+            "access_token": _required_text(bearer["access_token"]),
+            "refresh_token": _required_text(bearer["refresh_token"]),
+            "expires": (datetime.now(UTC) + timedelta(seconds=expires_s)).timestamp(),
+            "website_cookies": _parse_cookie_list(tokens["website_cookies"]),
+            "store_authentication_cookie": store_auth,
             "device_info": device_info,
             "customer_info": customer_info,
         }
-        _LOGGER.info("Register device: %s", scrub_fields(login_data))
-        return login_data
 
     async def _register_device_capabilities(self) -> None:
         """Register device capabilities."""
         _LOGGER.debug("Device capabilities for HTTP2: started registration")
 
-        _, json_token_resp = await self._http_wrapper.refresh_data(REFRESH_ACCESS_TOKEN)
+        refreshed, json_token_resp = await self._http_wrapper.refresh_data(
+            REFRESH_ACCESS_TOKEN
+        )
+        token = json_token_resp.get(REFRESH_ACCESS_TOKEN)
+        if not refreshed or not isinstance(token, str) or not token.strip():
+            raise CannotRegisterDevice("Unable to refresh Amazon access token")
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.PUT,
             url=URL.joinpath(
@@ -275,9 +343,7 @@ class AmazonLogin:
             ),
             input_data=DEVICE_CAPABILITIES,
             json_data=True,
-            extended_headers={
-                "Authorization": f"Bearer {json_token_resp.get(REFRESH_ACCESS_TOKEN)}"
-            },
+            extended_headers={"Authorization": f"Bearer {token}"},
         )
 
         if raw_resp.status != HTTPStatus.NO_CONTENT:
@@ -288,16 +354,22 @@ class AmazonLogin:
         _LOGGER.debug("Device capabilities for HTTP2: completed registration")
 
     async def login_mode_interactive(self, otp_code: str) -> dict[str, Any]:
-        """Login to Amazon interactively via OTP."""
-        _LOGGER.debug(
-            "Logging-in for %s [otp code: %s]",
-            obfuscate_email(self._session_state_data.login_email),
-            bool(otp_code),
-        )
+        """Login to Amazon interactively via OTP.
 
-        device_login_data = await self._login_mode_interactive_oauth(otp_code)
+        The password reference is cleared after the credential phase, or on
+        failure. A new interactive attempt requires a new login instance.
+        """
+        if not self._session_state_data.login_password:
+            raise CannotAuthenticate("Missing Amazon login credentials")
+        _LOGGER.debug("Starting interactive Amazon login")
+        try:
+            device_login_data = await self._login_mode_interactive_oauth(otp_code)
+        finally:
+            self._session_state_data.clear_login_password()
+            del otp_code
 
         login_data = await self._register_device(device_login_data)
+        del device_login_data
         self._session_state_data.login_stored_data = login_data
 
         await self._domain_refresh_auth_cookies()
@@ -328,15 +400,11 @@ class AmazonLogin:
                 code_verifier, registration_language="ja_JP"
             )
 
-        if not login_soup.find("input", id="auth-mfa-otpcode"):
-            # e.g. captcha, email verification or an unsupported MFA method
-            title = login_soup.title.get_text(strip=True) if login_soup.title else ""
-            _LOGGER.debug(
-                'Cannot find "auth-mfa-otpcode" in html source [%s]', login_url
-            )
-            raise CannotAuthenticate(
-                f"Unexpected login page '{title or 'unknown'}', expected OTP code entry"
-            )
+        # No more credential submissions after the optional language retry.
+        self._session_state_data.clear_login_password()
+        form = _login_form(login_soup)
+        if form is None or not form.find("input", id="auth-mfa-otpcode"):
+            raise CannotAuthenticate("Unexpected login page, expected OTP code entry")
 
         login_method, login_url = self._get_request_from_soup(login_soup, login_url)
 
@@ -350,15 +418,14 @@ class AmazonLogin:
             url=login_url,
             input_data=login_inputs,
         )
-        _LOGGER.debug("Login response url:%s", login_resp.url)
 
+        del login_inputs
         try:
             authcode = self._extract_code_from_url(login_resp.url)
         except CannotAuthenticate:
-            # Prefer Amazon's own message (e.g. invalid OTP) when available
+            # Prefer the generic login rejection when an error box is present.
             self._check_login_error(login_soup)
             raise
-        _LOGGER.debug("Login extracted authcode: %s", authcode)
 
         return {
             "authorization_code": authcode,
@@ -381,28 +448,38 @@ class AmazonLogin:
             url=login_url,
         )
 
-        # Email and password are now collected on separate pages
-        for field, value in (
-            ("email", self._session_state_data.login_email),
-            ("password", self._session_state_data.login_password),
-        ):
-            # Stop if Amazon returned a different page (captcha, verification...)
-            if not login_soup.find("input", {"name": field}):
-                _LOGGER.debug("Login page does not ask for %s", field)
+        # Email and password are collected on separate pages.
+        for field in ("email", "password"):
+            form = _login_form(login_soup)
+            if form is None or not form.find(
+                "input",
+                attrs=(
+                    {"name": field, "type": "password"}
+                    if field == "password"
+                    else {"name": field}
+                ),
+            ):
+                _LOGGER.debug("Expected Amazon credential field not present")
                 break
 
             login_method, login_url = self._get_request_from_soup(
                 login_soup, login_resp.url
             )
             login_inputs = self._get_inputs_from_soup(login_soup)
-            login_inputs[field] = value
+            login_inputs[field] = (
+                self._session_state_data.login_email
+                if field == "email"
+                else self._session_state_data.login_password
+            )
+            if not login_inputs[field]:
+                raise CannotAuthenticate("Missing Amazon login credentials")
 
-            _LOGGER.debug("Submit %s at %s", field, login_url)
             login_soup, login_resp = await self._http_wrapper.session_request(
                 method=login_method,
                 url=login_url,
                 input_data=login_inputs,
             )
+            del login_inputs
             self._check_login_error(login_soup)
 
         return login_resp.url, login_soup
@@ -416,10 +493,8 @@ class AmazonLogin:
             )
             raise WrongMethod
 
-        _LOGGER.debug(
-            "Logging-in for %s with stored data",
-            obfuscate_email(self._session_state_data.login_email),
-        )
+        self._session_state_data.clear_login_password()
+        _LOGGER.debug("Starting Amazon login with stored data")
 
         if not self._session_state_data.account_customer_id:
             await self.obtain_account_customer_id()
@@ -437,36 +512,67 @@ class AmazonLogin:
             url=URL.joinpath(self._session_state_data.alexa_website_url, URI_WELCOME),
         )
         json_data = await self._http_wrapper.response_to_json(raw_resp, "welcome")
-        return cast(
-            "str",
-            json_data.get(
-                "alexaHostName", self._session_state_data.alexa_website_url.host
-            ),
+        host = json_data.get(
+            "alexaHostName", self._session_state_data.alexa_website_url.host
         )
+        try:
+            trusted_host = validate_hostname(host, allowed_hosts=ALEXA_HOSTS)
+        except CannotConnect:
+            trusted_host = None
+        if trusted_host is None:
+            raise CannotAuthenticate("Untrusted Amazon Alexa hostname")
+        return trusted_host
+
+    def _parse_refreshed_cookies(
+        self, response: dict[str, Any]
+    ) -> list[tuple[URL, dict[str, str]]]:
+        """Validate all refreshed cookie groups before touching session state."""
+        groups = response["response"]["tokens"]["cookies"]
+        if not isinstance(groups, dict):
+            raise TypeError("Invalid Amazon cookie response")
+        if not groups:
+            raise ValueError("Invalid Amazon cookie response")
+        current = f"amazon.{self._session_state_data.domain}"
+        allowed = {
+            host
+            for root in (current, "amazon.com")
+            for host in (root, f"www.{root}", f"alexa.{root}")
+        }
+        result: list[tuple[URL, dict[str, str]]] = []
+        for raw_domain, entries in groups.items():
+            domain = validate_cookie_domain(raw_domain)
+            if domain not in allowed:
+                raise CannotConnect("Cookie domain outside current Amazon region")
+            url = URL.build(scheme="https", host=f".{domain}")
+            result.append((url, _parse_cookie_list(entries)))
+        return result
 
     async def _refresh_auth_cookies(self) -> None:
-        """Refresh cookies after domain swap."""
-        _, json_token_resp = await self._http_wrapper.refresh_data(REFRESH_AUTH_COOKIES)
+        """Refresh cookies after validating the complete response."""
+        refreshed, response = await self._http_wrapper.refresh_data(
+            REFRESH_AUTH_COOKIES
+        )
+        if not refreshed:
+            raise CannotAuthenticate("Unable to refresh Amazon cookies")
+        try:
+            groups = self._parse_refreshed_cookies(response)
+        except (CannotConnect, KeyError, TypeError, ValueError, CookieError):
+            groups = None
+        if groups is None:
+            raise CannotAuthenticate("Invalid Amazon cookie response")
 
-        # Need to take cookies from response and create them as cookies
-        website_cookies = self._session_state_data.login_stored_data[
-            "website_cookies"
-        ] = {}
+        website_cookies: dict[str, str] = {}
         await self._http_wrapper.clear_cookies()
-
-        cookie_json = json_token_resp["response"]["tokens"]["cookies"]
-        for cookie_domain in cookie_json:
-            for cookie in cookie_json[cookie_domain]:
-                new_cookie_value = cookie["Value"].replace(r'"', r"")
-                new_cookie = {cookie["Name"]: new_cookie_value}
-                await self._http_wrapper.set_cookies(
-                    new_cookie, URL.build(scheme="https", host=cookie_domain)
-                )
-                website_cookies.update(new_cookie)
-                if cookie["Name"] == "session-token":
-                    self._session_state_data.login_stored_data[
-                        "store_authentication_cookie"
-                    ] = {"cookie": new_cookie_value}
+        for url, cookies in groups:
+            for name, value in cookies.items():
+                await self._http_wrapper.set_cookies({name: value}, url)
+                website_cookies[name] = value
+        stored = self._session_state_data.login_stored_data
+        stored["website_cookies"] = website_cookies
+        if "session-token" in website_cookies:
+            stored["store_authentication_cookie"] = {
+                "cookie": website_cookies["session-token"]
+            }
 
     async def _domain_refresh_auth_cookies(self) -> None:
         """Refresh cookies after domain swap."""
@@ -479,11 +585,13 @@ class AmazonLogin:
         ):
             login_site = FE_SITE
         else:
-            login_site = (await self._get_alexa_domain()).replace(
-                "alexa", "https://www"
-            )
-        if login_site != DEFAULT_SITE:
-            _LOGGER.debug("User domain changed to %s", login_site)
+            host = await self._get_alexa_domain()
+            login_site = f"https://www.{host.removeprefix('alexa.')}"
+        if (
+            login_site != DEFAULT_SITE
+            or str(self._session_state_data.retail_site_url) != DEFAULT_SITE
+        ):
+            _LOGGER.debug("Applying Amazon account region")
             self._session_state_data.country_specific_data(login_site)
             await self._http_wrapper.clear_csrf_cookie()
             await self._refresh_auth_cookies()
@@ -500,4 +608,7 @@ class AmazonLogin:
         if not json_data.get("countryOfResidence"):
             raise MissingCountryError
 
-        self._session_state_data.account_customer_id = json_data["id"]
+        customer_id = json_data.get("id")
+        if not isinstance(customer_id, str) or not customer_id.strip():
+            raise CannotAuthenticate("Invalid Amazon account identifier")
+        self._session_state_data.account_customer_id = customer_id

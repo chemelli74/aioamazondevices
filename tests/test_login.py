@@ -184,13 +184,13 @@ async def test_get_request_from_soup_without_form(
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["error", "warning"])
 async def test_check_login_error(api: AmazonEchoApi, kind: str) -> None:
-    """An Amazon error or warning box fails authentication with its text."""
+    """An Amazon error or warning box fails authentication without its text."""
     soup = BeautifulSoup(
         ERROR_BOX.format(kind=kind, message="Something is wrong"), "html.parser"
     )
 
     with pytest.raises(
-        CannotAuthenticate, match="There was a problem Something is wrong"
+        CannotAuthenticate, match="Amazon rejected login credentials or OTP"
     ):
         api._login._check_login_error(soup)
 
@@ -247,7 +247,9 @@ async def test_login_interactive_oauth_wrong_email(
     )
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
-    with pytest.raises(CannotAuthenticate, match="No account found"):
+    with pytest.raises(
+        CannotAuthenticate, match="Amazon rejected login credentials or OTP"
+    ):
         await login._login_mode_interactive_oauth("123456")
 
     # The last request made was the email submission
@@ -260,7 +262,7 @@ async def test_login_interactive_oauth_wrong_email(
     [
         pytest.param(
             ERROR_BOX.format(kind="error", message="The code is not valid") + MFA_PAGE,
-            "The code is not valid",
+            "Amazon rejected login credentials or OTP",
             id="error-box",
         ),
         pytest.param("", "Unable to extract authorization code", id="no-error-box"),
@@ -269,7 +271,7 @@ async def test_login_interactive_oauth_wrong_email(
 async def test_login_interactive_oauth_no_code(
     api: AmazonEchoApi, final_page: str, match: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without an authorization code, Amazon's message is used when present."""
+    """Without a code, an error box triggers a generic authentication error."""
     login = api._login
     session_request = AsyncMock(
         side_effect=[
@@ -304,7 +306,7 @@ async def test_login_interactive_oauth_unexpected_page(
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
     with pytest.raises(
-        CannotAuthenticate, match="Unexpected login page 'Verify it's you'"
+        CannotAuthenticate, match="Unexpected login page, expected OTP code entry"
     ):
         await login._login_mode_interactive_oauth("123456")
 
@@ -474,16 +476,14 @@ async def test_register_device(
 async def test_register_device_failure_raises(
     api: AmazonEchoApi, mock_json_response: Callable[..., AsyncMock]
 ) -> None:
-    """A rejected registration raises with Amazon's message."""
+    """A rejected registration raises without Amazon's message."""
     mock_json_response(
         {"response": {"error": {"message": "Invalid authorization code"}}},
         status=HTTPStatus.BAD_REQUEST,
     )
     api._http_wrapper.cookies["frc"] = "FRC"
 
-    with pytest.raises(
-        CannotRegisterDevice, match="Bad Request: Invalid authorization code"
-    ):
+    with pytest.raises(CannotRegisterDevice, match="Amazon device registration failed"):
         await api._login._register_device(OAUTH_DATA)
 
 
@@ -555,6 +555,7 @@ async def test_login_interactive_runs_each_step(
         "site": "https://www.amazon.com",
     }
     assert login._session_state_data.login_stored_data is login_data
+    assert login._session_state_data.login_password == ""
 
 
 @pytest.mark.anyio
@@ -678,6 +679,7 @@ async def test_refresh_auth_cookies(
 ) -> None:
     """Refreshed cookies replace the old ones for each of their domains."""
     login = api._login
+    login._session_state_data.country_specific_data("https://www.amazon.co.uk")
     login._session_state_data.login_stored_data = {
         "website_cookies": {"old": "OLD"},
         "store_authentication_cookie": {"cookie": "OLD_SESSION"},
