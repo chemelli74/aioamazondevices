@@ -3,9 +3,10 @@
 
 """Implementation of device handling for Amazon devices."""
 
+import re
 from dataclasses import replace
 from http import HTTPMethod
-from typing import Any
+from typing import Any, TypeGuard
 
 from yarl import URL
 
@@ -23,11 +24,16 @@ from aioamazondevices.const.http import (
     URI_REBOOT,
 )
 from aioamazondevices.const.queries import QUERY_DEVICE_DATA, QUERY_DEVICE_FEATURES
-from aioamazondevices.exceptions import CannotRestartDevice, CannotRetrieveData
+from aioamazondevices.exceptions import (
+    CannotAuthenticate,
+    CannotRestartDevice,
+    CannotRetrieveData,
+)
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.implementation.feature_property_definitions import (
     resolve_feature_property_definition,
 )
+from aioamazondevices.security import ALEXA_HOSTS, validate_https_url
 from aioamazondevices.structures import AmazonDevice, AmazonDeviceFeature
 from aioamazondevices.utils import (
     _LOGGER,
@@ -37,32 +43,104 @@ from aioamazondevices.utils import (
 )
 
 
+def _object(value: object) -> dict[str, Any]:
+    """Use only JSON objects as nested containers."""
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value: object) -> list[Any]:
+    """Use only JSON arrays as collections."""
+    return value if isinstance(value, list) else []
+
+
+def _text(value: object) -> str | None:
+    """Accept only text, without coercing untrusted objects."""
+    return value if isinstance(value, str) else None
+
+
+def _identifier(value: object) -> TypeGuard[str]:
+    """Require a nonempty string for dictionary keys."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _identifiers(value: object) -> list[str]:
+    """Keep valid string identifiers in a JSON array."""
+    return [item for item in _items(value) if _identifier(item)]
+
+
+def _cluster_members(value: object, serial: str) -> dict[str, str | None]:
+    """Reject malformed memberships rather than dispatch to a partial group."""
+    if value is None or value == []:
+        return {serial: None}
+    if not isinstance(value, list) or not all(_identifier(item) for item in value):
+        raise CannotRetrieveData("Invalid Amazon device cluster membership")
+    return dict.fromkeys(value)
+
+
+def _number(value: object) -> float | None:
+    """Accept numeric range metadata, excluding boolean values."""
+    return (
+        value
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        else None
+    )
+
+
+def _path_identifier(value: object) -> TypeGuard[str]:
+    """Restrict reboot path segments to the observed identifier alphabet."""
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value) is not None
+
+
+def _valid_bearer(value: object) -> TypeGuard[str]:
+    """Require a nonempty printable ASCII header value without spaces."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value.isascii()
+        and value.isprintable()
+        and " " not in value
+    )
+
+
 def _endpoint_text(endpoint: dict[str, Any], key: str) -> str | None:
     """Return the text of a GraphQL endpoint attribute."""
-    return ((endpoint.get(key) or {}).get("value") or {}).get("text")
+    return _text(_object(_object(endpoint.get(key)).get("value")).get("text"))
 
 
 def _endpoint_device_type(endpoint: dict[str, Any]) -> str | None:
     """Return the legacy device type of a GraphQL endpoint."""
-    legacy_identifiers = endpoint.get("legacyIdentifiers") or {}
-    return _endpoint_text(legacy_identifiers.get("dmsIdentifier") or {}, "deviceType")
+    legacy_identifiers = _object(endpoint.get("legacyIdentifiers"))
+    return _endpoint_text(
+        _object(legacy_identifiers.get("dmsIdentifier")), "deviceType"
+    )
 
 
 def _device_type(endpoint: dict[str, Any], base_device: dict[str, Any] | None) -> str:
     """Return the device type, preferring the GraphQL endpoint one."""
-    return _endpoint_device_type(endpoint) or (base_device or {}).get("deviceType", "")
+    return (
+        _endpoint_device_type(endpoint)
+        or _text(_object(base_device).get("deviceType"))
+        or ""
+    )
 
 
 def _endpoint_primary_display_category(endpoint: dict[str, Any]) -> str:
     """Return the primary display category of a GraphQL endpoint."""
-    display_categories = endpoint.get("displayCategories") or {}
-    return (display_categories.get("primary") or {}).get("value") or "UNKNOWN"
+    display_categories = _object(endpoint.get("displayCategories"))
+    return _text(_object(display_categories.get("primary")).get("value")) or "UNKNOWN"
 
 
 def _endpoint_entity_id(endpoint: dict[str, Any]) -> str | None:
     """Return the legacy entity ID of a GraphQL endpoint."""
-    legacy_identifiers = endpoint.get("legacyIdentifiers") or {}
-    return (legacy_identifiers.get("chrsIdentifier") or {}).get("entityId")
+    legacy_identifiers = _object(endpoint.get("legacyIdentifiers"))
+    return _text(_object(legacy_identifiers.get("chrsIdentifier")).get("entityId"))
+
+
+def _named_items(value: object) -> list[str]:
+    """Extract valid names from property and operation arrays."""
+    return [
+        name for item in _items(value) if _identifier(name := _object(item).get("name"))
+    ]
 
 
 def _parse_features(
@@ -81,27 +159,27 @@ def _parse_features(
     """
     features: dict[str, dict[str, AmazonDeviceFeature]] = {}
     unsupported_features: dict[str, dict[str, AmazonDeviceFeature]] = {}
-    for feature in endpoint_state.get("features") or []:
-        if not (name := feature.get("name")):
+    for entry in _items(endpoint_state.get("features")):
+        feature = _object(entry)
+        if not _identifier(name := feature.get("name")):
             continue
 
-        configuration = feature.get("configuration") or {}
+        configuration = _object(feature.get("configuration"))
         # mode features list their options with friendly names,
         # thermostats only their supported mode IDs; names fall back to the ID
         supported_modes = {
-            option["value"]: _endpoint_text(
-                option.get("modeResources") or {}, "friendlyName"
-            )
-            or option["value"]
-            for option in configuration.get("modeOptions") or []
-            if option.get("value")
-        } or {mode: mode for mode in configuration.get("supportedModes") or []}
-        supported_range = configuration.get("supportedRange") or {}
+            mode: _endpoint_text(_object(option.get("modeResources")), "friendlyName")
+            or mode
+            for entry in _items(configuration.get("modeOptions"))
+            if _identifier(mode := (option := _object(entry)).get("value"))
+        } or {mode: mode for mode in _identifiers(configuration.get("supportedModes"))}
+        supported_range = _object(configuration.get("supportedRange"))
 
-        instance = feature.get("instance") or ""
-        properties = [
-            prop["name"] for prop in feature.get("properties") or [] if prop.get("name")
-        ]
+        raw_instance = feature.get("instance")
+        if raw_instance is not None and not isinstance(raw_instance, str):
+            continue
+        instance = raw_instance or ""
+        properties = _named_items(feature.get("properties"))
         sensor_keys = {
             prop: definition.key
             for prop in properties
@@ -112,17 +190,13 @@ def _parse_features(
             )
         }
         parsed_feature = AmazonDeviceFeature(
-            supported_operations=[
-                operation["name"]
-                for operation in feature.get("operations") or []
-                if operation.get("name")
-            ],
+            supported_operations=_named_items(feature.get("operations")),
             properties=properties,
             supported_modes=supported_modes,
             friendly_name=_endpoint_text(configuration, "friendlyName"),
-            minimum_value=supported_range.get("minimumValue"),
-            maximum_value=supported_range.get("maximumValue"),
-            precision=supported_range.get("precision"),
+            minimum_value=_number(supported_range.get("minimumValue")),
+            maximum_value=_number(supported_range.get("maximumValue")),
+            precision=_number(supported_range.get("precision")),
             unit_of_measure=_endpoint_text(configuration, "unitOfMeasure"),
             raw_configuration=configuration,
             sensor_keys={},
@@ -151,7 +225,7 @@ def _parse_features(
 
 
 def _resolve_model_details(
-    device_type: str, account_name: str, model: str | None, manufacturer: str | None
+    device_type: str, model: str | None, manufacturer: str | None
 ) -> tuple[str | None, str | None, str | None]:
     """Normalize a model and split its hardware revision off.
 
@@ -161,20 +235,15 @@ def _resolve_model_details(
     hardcoded_data = DEVICE_TYPES_HARDCODED_METADATA.get(device_type, {})
 
     if not model:
-        _LOGGER.debug(
-            "Looking hardcoded model for device type %s [%s]",
-            device_type,
-            account_name,
-        )
+        _LOGGER.debug("Looking up fallback device model")
         model = hardcoded_data.get("model")
 
     device_model, hardware_version = parse_device_details(model)
 
     if not device_model:
         _LOGGER.warning(
-            "Unknown device type '%s' for %s: please read https://github.com/chemelli74/aioamazondevices/wiki/Unknown-Device-Types",
-            device_type,
-            account_name,
+            "Unknown device type: please read "
+            "https://github.com/chemelli74/aioamazondevices/wiki/Unknown-Device-Types"
         )
         return model, None, manufacturer
 
@@ -238,16 +307,13 @@ class AmazonDeviceHandler:
             elif _endpoint_device_type(endpoint) in ENDPOINT_ONLY_DEVICES:
                 selected_devices[serial_number] = (endpoint, None)
             else:
-                _LOGGER.debug(
-                    "Skipping endpoint without devices-v2 data: %s",
-                    _endpoint_text(endpoint, "friendlyNameObject"),
-                )
+                _LOGGER.debug("Skipping endpoint without devices-v2 data")
 
         endpoints_features = await self._get_endpoints_features(
             [
                 endpoint_id
                 for endpoint, _ in selected_devices.values()
-                if (endpoint_id := endpoint.get("endpointId"))
+                if _identifier(endpoint_id := endpoint.get("endpointId"))
             ]
         )
 
@@ -255,7 +321,7 @@ class AmazonDeviceHandler:
 
         for serial_number, (endpoint, base_device) in selected_devices.items():
             if endpoint_features := endpoints_features.get(
-                endpoint.get("endpointId", "")
+                _text(endpoint.get("endpointId")) or ""
             ):
                 features, unsupported_features = _parse_features(
                     endpoint_features, _device_type(endpoint, base_device)
@@ -329,26 +395,31 @@ class AmazonDeviceHandler:
         by serial number, so it is passed in rather than read again here.
         """
         base = base_device or {}
-        account_customer_id = self._session_state_data.account_customer_id
-        capabilities: list[str] = base.get("capabilities") or []
-        owner_customer_id: str | None = base.get("deviceOwnerCustomerId")
+        account_customer_id = _text(self._session_state_data.account_customer_id)
+        capabilities = _identifiers(base.get("capabilities"))
+        owner_customer_id = _text(base.get("deviceOwnerCustomerId"))
 
-        account_name = _endpoint_text(endpoint, "friendlyNameObject") or base.get(
-            "accountName", ""
+        account_name = (
+            _endpoint_text(endpoint, "friendlyNameObject")
+            or _text(base.get("accountName"))
+            or ""
         )
         device_type = _device_type(endpoint, base_device)
         # devices-v2 is the only source of a device family, so a device that
         # has no devices-v2 data at all is a different case to one whose data
         # does not name a family
-        family = (base.get("deviceFamily") or "Unknown") if base else "Endpoint Only"
+        family = (
+            (_text(base.get("deviceFamily")) or "Unknown") if base else "Endpoint Only"
+        )
 
         model, hardware_version, manufacturer = _resolve_model_details(
             device_type,
-            account_name,
-            _endpoint_text(endpoint, "model") or base.get("deviceTypeFriendlyName"),
+            _endpoint_text(endpoint, "model")
+            or _text(base.get("deviceTypeFriendlyName")),
             _endpoint_text(endpoint, "manufacturer"),
         )
 
+        endpoint_id = endpoint.get("endpointId")
         return AmazonDevice(
             account_name=account_name,
             capabilities=capabilities,
@@ -358,15 +429,15 @@ class AmazonDeviceHandler:
             device_owner_customer_id=owner_customer_id or account_customer_id or "n/a",
             household_device=bool(owner_customer_id)
             and owner_customer_id == account_customer_id,
-            device_cluster_members=dict.fromkeys(
-                base.get("clusterMembers") or [serial_number]
+            device_cluster_members=_cluster_members(
+                base.get("clusterMembers"), serial_number
             ),
-            parent_clusters=base.get("parentClusters") or [],
-            online=base.get("online", True),
+            parent_clusters=_identifiers(base.get("parentClusters")),
+            online=base.get("online", True) is True,
             serial_number=serial_number,
             software_version=_endpoint_text(endpoint, "softwareVersion")
             or (
-                base.get("softwareVersion")
+                _text(base.get("softwareVersion"))
                 if "SUPPORTS_SOFTWARE_VERSION" in capabilities
                 else None
             ),
@@ -374,7 +445,7 @@ class AmazonDeviceHandler:
             model=model,
             hardware_version=hardware_version,
             entity_id=_endpoint_entity_id(endpoint),
-            endpoint_id=endpoint.get("endpointId"),
+            endpoint_id=endpoint_id if _identifier(endpoint_id) else None,
             notifications_supported=any(
                 capability in capabilities
                 for capability in ["REMINDERS", "TIMERS_AND_ALARMS"]
@@ -387,6 +458,14 @@ class AmazonDeviceHandler:
             unsupported_features=unsupported_features,
         )
 
+    def _alexa_origin(self) -> URL:
+        """Restrict device requests to a validated Alexa origin."""
+        return validate_https_url(
+            self._session_state_data.alexa_website_url,
+            allowed_hosts=ALEXA_HOSTS,
+            origin_only=True,
+        )
+
     async def _get_base_devices_data(self) -> dict[str, dict[str, Any]]:
         """Get the raw devices-v2 data, keyed by serial number.
 
@@ -395,26 +474,30 @@ class AmazonDeviceHandler:
         """
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.GET,
-            url=URL.joinpath(self._session_state_data.alexa_website_url, URI_DEVICES),
+            url=self._alexa_origin().joinpath(URI_DEVICES),
         )
 
         json_data = await self._http_wrapper.response_to_json(raw_resp, "devices")
 
+        entries = json_data.get("devices")
+        if not isinstance(entries, list):
+            raise CannotRetrieveData("Invalid Amazon devices response")
         base_devices: dict[str, dict[str, Any]] = {}
-        for device in json_data["devices"]:
-            # Remove stale, orphaned and virtual devices
-            if not device or (device.get("deviceType") in DEVICE_TYPES_TO_IGNORE):
+        for entry in entries:
+            device = _object(entry)
+            if not _identifier(serial := device.get("serialNumber")):
+                continue
+            if not _identifier(device_type := device.get("deviceType")):
+                continue
+            if device_type in DEVICE_TYPES_TO_IGNORE:
                 continue
 
-            # Skip devices that cannot be used with voice features
-            if "MICROPHONE" not in device["capabilities"]:
-                _LOGGER.debug(
-                    "Skipping device without microphone capabilities: %s",
-                    device["accountName"],
-                )
+            # Skip devices that cannot be used with voice features.
+            if "MICROPHONE" not in _identifiers(device.get("capabilities")):
+                _LOGGER.debug("Skipping device without microphone capabilities")
                 continue
 
-            base_devices[device["serialNumber"]] = device
+            base_devices[serial] = device
 
         return base_devices
 
@@ -427,9 +510,7 @@ class AmazonDeviceHandler:
 
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_NEXUS_GRAPHQL
-            ),
+            url=self._alexa_origin().joinpath(URI_NEXUS_GRAPHQL),
             input_data=payload,
             json_data=True,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
@@ -450,10 +531,12 @@ class AmazonDeviceHandler:
         devices_endpoints: dict[str, dict[str, Any]] = {}
         for endpoint in endpoints:
             # save looking up sensor data on apps
-            if (endpoint.get("alexaEnabledMetadata") or {}).get("category") == "APP":
+            if _object(endpoint.get("alexaEnabledMetadata")).get("category") == "APP":
                 continue
 
-            if not (serial_number := _endpoint_text(endpoint, "serialNumber")):
+            if not _identifier(
+                serial_number := _endpoint_text(endpoint, "serialNumber")
+            ):
                 continue
 
             devices_endpoints[serial_number] = endpoint
@@ -483,9 +566,7 @@ class AmazonDeviceHandler:
 
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_NEXUS_GRAPHQL
-            ),
+            url=self._alexa_origin().joinpath(URI_NEXUS_GRAPHQL),
             input_data=payload,
             json_data=True,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
@@ -506,15 +587,20 @@ class AmazonDeviceHandler:
             raise CannotRetrieveData("No endpoint features received")
 
         return {
-            endpoint["endpointId"]: endpoint
+            endpoint_id: endpoint
             for endpoint in endpoints
-            if endpoint.get("endpointId")
+            if _identifier(endpoint_id := endpoint.get("endpointId"))
+            and endpoint_id in endpoint_ids
         }
 
     async def restart_device(self, device: AmazonDevice) -> None:
         """Restart a device."""
-        url = URL.joinpath(
-            self._session_state_data.alexa_website_url,
+        if not (
+            _path_identifier(device.device_type)
+            and _path_identifier(device.serial_number)
+        ):
+            raise CannotRestartDevice("Invalid Amazon reboot device identifier")
+        url = self._alexa_origin().joinpath(
             URI_REBOOT.format(
                 device_type=device.device_type, serial_number=device.serial_number
             ),
@@ -524,7 +610,11 @@ class AmazonDeviceHandler:
             "deviceType": device.device_type,
         }
 
-        access_token = self._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN]
+        access_token = self._session_state_data.login_stored_data.get(
+            REFRESH_ACCESS_TOKEN
+        )
+        if not _valid_bearer(access_token):
+            raise CannotAuthenticate("Invalid Amazon reboot access token")
 
         try:
             await self._http_wrapper.session_request(
@@ -537,8 +627,8 @@ class AmazonDeviceHandler:
                     "User-Agent": REQUEST_AGENT["Amazon"],
                 },
             )
-        except CannotRetrieveData as exc:
-            # Reraise standard exception with more context
-            raise CannotRestartDevice(
-                f"Failed to restart device {device.account_name}"
-            ) from exc
+        except CannotRetrieveData:
+            error = CannotRestartDevice("Failed to restart device")
+        else:
+            return
+        raise error

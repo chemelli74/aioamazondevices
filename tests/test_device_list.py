@@ -3,11 +3,12 @@
 
 """Tests for the GraphQL driven device list."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from yarl import URL
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import (
@@ -17,7 +18,8 @@ from aioamazondevices.const.devices import (
     SPEAKER_GROUP_FAMILY,
 )
 from aioamazondevices.const.http import ARRAY_WRAPPER
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotConnect, CannotRetrieveData
+from aioamazondevices.implementation import device as device_module
 from aioamazondevices.implementation.device import AmazonDeviceHandler
 from aioamazondevices.structures import AmazonDeviceFeature
 
@@ -25,6 +27,7 @@ from .const import TEST_CUSTOMER_ID, TEST_SERIAL_1, TEST_SERIAL_2, TEST_SERIAL_G
 
 TEST_SERIAL_AQM = "AQM-1"
 TEST_SERIAL_THERMOSTAT = "THERMOSTAT-1"
+MARKER = "synthetic-device-marker"
 
 # the autouse fixture below replaces the lookup, keep the real one to test it
 _get_endpoints_features = AmazonDeviceHandler._get_endpoints_features
@@ -736,3 +739,315 @@ async def test_base_devices_data_skips_unusable_devices(
     )
 
     assert await api._device_handler._get_base_devices_data() == {TEST_SERIAL_1: device}
+
+
+@pytest.mark.anyio
+async def test_device_diagnostics_do_not_log_private_metadata(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown models and skipped endpoints do not expose names or type IDs."""
+    handler = api._device_handler
+    _patch_sources(
+        monkeypatch,
+        handler,
+        devices_endpoints={
+            TEST_SERIAL_1: _endpoint(TEST_SERIAL_1, device_type=MARKER, model=None),
+            MARKER: _endpoint(MARKER),
+        },
+        base_devices={TEST_SERIAL_1: _base_device(TEST_SERIAL_1, device_type=MARKER)},
+    )
+    await handler.update_devices()
+    assert handler.devices[TEST_SERIAL_1].device_type == MARKER
+    assert "Unknown device type:" in debug_logs.text
+    assert "Unknown-Device-Types" in debug_logs.text
+    assert "Skipping endpoint without devices-v2 data" in debug_logs.text
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({}, id="missing-devices"),
+        pytest.param({"devices": None}, id="null-devices"),
+        pytest.param({"devices": {"name": MARKER}}, id="non-array-devices"),
+    ],
+)
+async def test_invalid_base_devices_envelope(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+    response: dict[str, Any],
+) -> None:
+    """A malformed device collection fails without reporting response contents."""
+    mock_json_response(response)
+    with pytest.raises(
+        CannotRetrieveData, match="Invalid Amazon devices response"
+    ) as caught:
+        await api._device_handler._get_base_devices_data()
+    assert MARKER not in str(caught.value)
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_malformed_base_devices_do_not_hide_valid_devices(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Skip malformed entries and never log the name of a skipped device."""
+    valid = _base_device(TEST_SERIAL_1)
+    mock_json_response(
+        {
+            "devices": [
+                None,
+                MARKER,
+                {"serialNumber": [], "deviceType": "ECHO_TYPE"},
+                {**_base_device(MARKER), "deviceType": {}},
+                {**_base_device(MARKER), "capabilities": "MICROPHONE"},
+                _base_device(MARKER, capabilities=["AUDIO_PLAYER"]),
+                valid,
+            ]
+        }
+    )
+    assert await api._device_handler._get_base_devices_data() == {TEST_SERIAL_1: valid}
+    assert "Skipping device without microphone capabilities" in debug_logs.text
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_malformed_endpoint_metadata_is_not_used_as_key(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Skip invalid serials and accept a valid endpoint with optional bad metadata."""
+    valid = {**_endpoint(TEST_SERIAL_1), "alexaEnabledMetadata": [MARKER]}
+    mock_json_response(
+        {
+            "data": {
+                "listEndpoints": {
+                    "endpoints": [
+                        {**_endpoint(MARKER), "serialNumber": {"value": {"text": []}}},
+                        {**_endpoint(MARKER), "serialNumber": {"value": MARKER}},
+                        {**_endpoint(MARKER), "serialNumber": "wrong"},
+                        {**_endpoint(MARKER), "serialNumber": _text(" ")},
+                        valid,
+                    ]
+                }
+            }
+        }
+    )
+    assert await api._device_handler._get_devices_endpoint_data() == {
+        TEST_SERIAL_1: valid
+    }
+
+
+@pytest.mark.anyio
+async def test_malformed_device_fields_are_not_coerced(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoints_features: AsyncMock,
+) -> None:
+    """Malformed optional fields cannot become keys, flags or dataclass text."""
+    endpoint = _endpoint(TEST_SERIAL_1)
+    endpoint.update(
+        {
+            "endpointId": [MARKER],
+            "friendlyNameObject": [MARKER],
+            "displayCategories": {"primary": {"value": [MARKER]}},
+            "legacyIdentifiers": {
+                "dmsIdentifier": [],
+                "chrsIdentifier": {"entityId": []},
+            },
+            "model": {"value": {"text": []}},
+            "manufacturer": {"value": {"text": {}}},
+            "softwareVersion": {"value": "wrong"},
+        }
+    )
+    base = _base_device(TEST_SERIAL_1)
+    base.update(
+        {
+            "accountName": [],
+            "deviceFamily": {},
+            "capabilities": ["MICROPHONE", "SUPPORTS_SOFTWARE_VERSION", []],
+            "deviceOwnerCustomerId": {},
+            "deviceTypeFriendlyName": [],
+            "softwareVersion": [],
+            "clusterMembers": [TEST_SERIAL_1],
+            "parentClusters": MARKER,
+            "online": "false",
+        }
+    )
+    handler = api._device_handler
+    _patch_sources(
+        monkeypatch, handler, {TEST_SERIAL_1: endpoint}, {TEST_SERIAL_1: base}
+    )
+    await handler.update_devices()
+    endpoints_features.assert_awaited_once_with([])
+    device = handler.devices[TEST_SERIAL_1]
+    assert device.account_name == ""
+    assert device.device_type == "ECHO_TYPE"
+    assert device.device_family == "Unknown"
+    assert device.primary_display_category == "UNKNOWN"
+    assert device.capabilities == ["MICROPHONE", "SUPPORTS_SOFTWARE_VERSION"]
+    assert device.device_cluster_members == {TEST_SERIAL_1: "ECHO_TYPE"}
+    assert device.parent_clusters == []
+    assert not device.online
+    assert device.endpoint_id is None
+    assert device.entity_id is None
+    assert device.model is None
+    assert device.software_version is None
+    assert device.manufacturer is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({}, id="object"),
+        pytest.param(MARKER, id="text"),
+    ],
+)
+def test_non_array_features_ignored(value: object) -> None:
+    """Do not iterate a malformed features container as a collection."""
+    assert device_module._parse_features({"features": value}, "ECHO_TYPE") == ({}, {})
+
+
+def test_malformed_feature_fields_are_filtered() -> None:
+    """Keep valid property and mode metadata while skipping invalid entries."""
+    configuration: dict[str, Any] = {
+        "modeOptions": [None, {"value": []}, {"value": "valid", "modeResources": []}],
+        "supportedRange": {"minimumValue": True, "maximumValue": "9", "precision": 0.5},
+        "friendlyName": {"value": {"text": []}},
+        "unitOfMeasure": [MARKER],
+    }
+    supported, unsupported = device_module._parse_features(
+        {
+            "features": [
+                None,
+                {"name": []},
+                {"name": "invalid-instance", "instance": [MARKER]},
+                {
+                    "name": "range",
+                    "instance": "test-range",
+                    "properties": [None, {"name": []}, {"name": "rangeValue"}],
+                    "operations": [None, {"name": []}, {"name": "setRangeValue"}],
+                    "configuration": configuration,
+                },
+                {"name": "mode", "configuration": {"supportedModes": [[], "ON", " "]}},
+                {
+                    "name": "power",
+                    "configuration": [],
+                    "properties": MARKER,
+                    "operations": {},
+                },
+            ]
+        },
+        "ECHO_TYPE",
+    )
+    assert supported == {}
+    assert unsupported == {
+        "range": {
+            "test-range": _feature(
+                properties=["rangeValue"],
+                supported_operations=["setRangeValue"],
+                supported_modes={"valid": "valid"},
+                precision=0.5,
+                raw_configuration=configuration,
+            )
+        },
+        "mode": {
+            "": _feature(
+                supported_modes={"ON": "ON"},
+                raw_configuration={"supportedModes": [[], "ON", " "]},
+            )
+        },
+        "power": {"": _feature()},
+    }
+
+
+@pytest.mark.anyio
+async def test_unrequested_endpoint_features_are_ignored(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Do not insert unsolicited or malformed endpoint IDs into the state cache."""
+    valid = {"endpointId": TEST_SERIAL_1, "features": []}
+    mock_json_response(
+        {
+            ARRAY_WRAPPER: [
+                {
+                    "data": {
+                        "listEndpoints": {
+                            "endpoints": [
+                                {"endpointId": [MARKER], "features": []},
+                                {"endpointId": MARKER, "features": []},
+                                valid,
+                            ]
+                        }
+                    }
+                }
+            ]
+        }
+    )
+    assert await _get_endpoints_features(api._device_handler, [TEST_SERIAL_1]) == {
+        TEST_SERIAL_1: valid
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["base", "endpoints", "features"])
+async def test_device_queries_reject_wrong_origin(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """All device discovery requests are constrained to the Alexa role."""
+    monkeypatch.setattr(
+        type(api._session_state_data),
+        "alexa_website_url",
+        property(lambda _: URL("https://www.amazon.com")),
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    handler = api._device_handler
+    queries: dict[str, Callable[[], Awaitable[dict[str, dict[str, Any]]]]] = {
+        "base": handler._get_base_devices_data,
+        "endpoints": handler._get_devices_endpoint_data,
+        "features": lambda: _get_endpoints_features(handler, [TEST_SERIAL_1]),
+    }
+    with pytest.raises(CannotConnect):
+        await queries[method]()
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([TEST_SERIAL_1, {}], id="invalid-member"),
+        pytest.param(MARKER, id="non-array"),
+    ],
+)
+async def test_invalid_cluster_membership_preserves_previous_devices(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    members: object,
+) -> None:
+    """Never replace known devices with a partial speaker group membership."""
+    handler = api._device_handler
+    endpoints = {TEST_SERIAL_1: _endpoint(TEST_SERIAL_1)}
+    base = _base_device(TEST_SERIAL_1)
+    _patch_sources(monkeypatch, handler, endpoints, {TEST_SERIAL_1: base})
+    await handler.update_devices()
+    known = handler.devices
+    base["clusterMembers"] = members
+    with pytest.raises(
+        CannotRetrieveData, match="Invalid Amazon device cluster membership"
+    ):
+        await handler.update_devices()
+    assert handler.devices is known
+
+
+def test_empty_cluster_membership_preserves_self_target() -> None:
+    """An explicitly empty membership retains the existing single-device default."""
+    assert device_module._cluster_members([], TEST_SERIAL_1) == {TEST_SERIAL_1: None}
