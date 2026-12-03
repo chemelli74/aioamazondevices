@@ -97,14 +97,14 @@ def test_check_and_log_graphql_errors_no_errors(
         pytest.param(
             {"errors": [{"message": "Failed", "path": ["listEndpoints"]}, {}]},
             [
-                "Error running query: TEST_QUERY - Failed for path ['listEndpoints']",
-                "Error running query: TEST_QUERY - Unknown error for path Unknown path",
+                "Error running query: TEST_QUERY",
+                "Error running query: TEST_QUERY",
             ],
             id="every-error",
         ),
         pytest.param(
             {ARRAY_WRAPPER: [{"errors": [{"message": "Boom", "path": "x"}]}]},
-            ["Error running query: TEST_QUERY - Boom for path x"],
+            ["Error running query: TEST_QUERY"],
             id="array-wrapped",
         ),
     ],

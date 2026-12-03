@@ -331,7 +331,7 @@ async def test_endpoint_data_reads_a_single_endpoints_list(
     [
         pytest.param(
             {"errors": [{"message": "Boom", "path": ["listEndpoints"]}]},
-            "Error running query: QUERY_DEVICE_DATA - Boom",
+            "Error running query: QUERY_DEVICE_DATA",
             id="graphql-errors",
         ),
         pytest.param(

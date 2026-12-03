@@ -7,6 +7,7 @@ import logging
 import re
 import traceback
 from collections.abc import Collection
+from email.errors import MessageError
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default
@@ -21,6 +22,7 @@ from aioamazondevices.structures import AmazonDevice
 
 _LOGGER = logging.getLogger(__package__)
 _MAX_JSON_PARSE_DEPTH = 10
+_MAX_SCRUB_DEPTH = 32
 _PACKAGE_DIR = Path(__file__).parent
 
 TO_REDACT = {
@@ -35,21 +37,44 @@ TO_REDACT = {
     "appActionToken",
     "Authorization",
     "authorization_code",
+    "bearer_token",
     "city",
+    "client_secret",
     "code_verifier",
+    "cookie",
     "cookies",
     "county",
     "csrf",
+    "csrf_token",
     "device_private_key",
+    "device_secret",
     "deviceAccountId",
+    "device_serial_number",
     "deviceAddress",
+    "encrypted_password",
+    "endpoint_id",
+    "entity_id",
     "given_name",
+    "id_token",
+    "identity_token",
+    "login_password",
+    "mac_dms",
     "metadata1",
+    "mfa_code",
+    "openid.oa2.authorization_code",
+    "openid.oa2.code_challenge",
+    "otp",
     "otpCode",
     "password",
     "postalCode",
+    "proxy-authorization",
     "refresh_token",
     "secureSessionToken",
+    "serial_number",
+    "session_id",
+    "session_token",
+    "set-cookie",
+    "signature",
     "source_token",
     "state",
     "store_authentication_cookie",
@@ -59,10 +84,15 @@ TO_REDACT = {
     "user_id",
     "username",
     "website_cookies",
+    "x-adp-signature",
+    "x-adp-token",
+    "x-amz-access-token",
+    "x-amzn-authorization",
 }
 
 # Partially shown so log lines of different accounts can be told apart
 TO_OBFUSCATE = {
+    "account_customer_id",
     "customerId",
     "destinationUserId",
     "deviceOwnerCustomerId",
@@ -75,11 +105,11 @@ def http2_extract_json_from_part(part: bytes) -> dict[str, Any] | None:
 
     def _validate_content_type(content_type: str) -> None:
         if content_type != "application/json":
-            raise ValueError(f"Unexpected content-type: {content_type!r}")
+            raise ValueError("Unexpected content type")
 
     def _validate_json_object(parsed: Any) -> dict[str, Any]:  # noqa: ANN401
         if not isinstance(parsed, dict):
-            raise TypeError(f"Expected JSON object, got {type(parsed)!r}")
+            raise TypeError("Expected JSON object")
         return parsed
 
     try:
@@ -88,12 +118,8 @@ def http2_extract_json_from_part(part: bytes) -> dict[str, Any] | None:
         # The part is application/json, so its decoded content is bytes.
         body = msg.get_content()
         parsed = _validate_json_object(string_recursive_parse(orjson.loads(body)))
-    except (TypeError, ValueError, orjson.JSONDecodeError):
-        _LOGGER.warning(
-            "Failed to parse multipart section: %s",
-            part.decode("utf-8", errors="replace"),
-            exc_info=True,
-        )
+    except (TypeError, ValueError, LookupError, MessageError):
+        _LOGGER.warning("Failed to parse multipart section")
         return None
     else:
         return parsed
@@ -105,11 +131,20 @@ def http2_parse_boundary_delimiter(content_type: str) -> bytes:
     Returns the full delimiter bytes (with '--' prefix) ready for use
     with bytes.find().
     """
-    msg = EmailMessage()
-    msg["Content-Type"] = content_type
-    if not (boundary := msg.get_boundary()):
+    try:
+        msg = EmailMessage()
+        msg["Content-Type"] = content_type
+        boundary = msg.get_boundary()
+    except (TypeError, ValueError, LookupError, MessageError):
+        boundary = None
+
+    if not boundary:
         raise CannotRetrieveData("Missing multipart boundary")
-    return f"--{boundary}".encode()
+    if not re.fullmatch(
+        r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]", boundary
+    ):
+        raise CannotRetrieveData("Invalid multipart boundary")
+    return f"--{boundary}".encode("ascii")
 
 
 def obfuscate_string(
@@ -142,44 +177,75 @@ def obfuscate_email(email: str) -> str:
         return f"{obf_user}@{obf_domain}.{domain_ext}"
 
 
+def _normalize_field_name(value: str) -> str:
+    """Normalize common case and separator variants of a field name."""
+    return re.sub(r"[-_.]", "", value).casefold()
+
+
+_OBFUSCATED_FIELD_NAMES = frozenset(map(_normalize_field_name, TO_OBFUSCATE))
+
+
 def scrub_fields(
     obj: Any,  # noqa: ANN401
     field_names: Collection[str] = TO_REDACT,
     replacement: str = "[REDACTED]",
 ) -> Any:  # noqa: ANN401
-    """Return a deep-copied version of *obj* with redacted keys."""
+    """Return a recursively redacted copy of structured data.
+
+    Keys are matched regardless of case and common separators. A depth limit
+    prevents unbounded recursion. Free-form strings and unknown keys are not
+    sanitized; never treat this helper as a guarantee that a payload is log-safe.
+    """
+    normalized_fields = frozenset(map(_normalize_field_name, field_names))
+    return _scrub_fields(obj, normalized_fields, replacement, 0)
+
+
+def _scrub_fields(
+    obj: Any,  # noqa: ANN401
+    field_names: frozenset[str],
+    replacement: str,
+    depth: int,
+) -> Any:  # noqa: ANN401
+    if depth >= _MAX_SCRUB_DEPTH:
+        return replacement
+
+    next_depth = depth + 1
     if isinstance(obj, dict):
         result: dict[Any, Any] = {}
         for k, v in obj.items():
-            # Keep empty values, obfuscate or redact sensitive keys
+            key = _normalize_field_name(k) if isinstance(k, str) else None
             if v is None:
                 result[k] = None
-            elif k == "email":
+            elif key == "email":
                 result[k] = obfuscate_email(v) if isinstance(v, str) else replacement
-            elif k in TO_OBFUSCATE:
+            elif key in _OBFUSCATED_FIELD_NAMES:
                 result[k] = (
                     obfuscate_customer_id(v) if isinstance(v, str) else replacement
                 )
-            elif k in field_names:
+            elif key in field_names:
                 result[k] = replacement
-            elif k == "customer_info":
-                # the account holder's real name; elsewhere "name" is an identifier
-                result[k] = scrub_fields(v, set(field_names) | {"name"}, replacement)
+            elif key == "customerinfo":
+                result[k] = _scrub_fields(
+                    v, field_names | {"name"}, replacement, next_depth
+                )
             else:
-                # Otherwise keep walking
-                result[k] = scrub_fields(v, field_names, replacement)
+                result[k] = _scrub_fields(v, field_names, replacement, next_depth)
         return result
 
     if isinstance(obj, list):
-        return [scrub_fields(item, field_names, replacement) for item in obj]
+        return [
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        ]
 
     if isinstance(obj, tuple):
-        return tuple(scrub_fields(item, field_names, replacement) for item in obj)
+        return tuple(
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        )
 
-    if isinstance(obj, set):
-        # Note: a set cannot contain mutable/unhashable items like dicts,
-        # so we assume its members are hashable after scrubbing.
-        return {scrub_fields(item, field_names, replacement) for item in obj}
+    if isinstance(obj, (set, frozenset)):
+        return type(obj)(
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        )
 
     return obj
 
@@ -222,47 +288,56 @@ def parse_device_details(model: str | None) -> tuple[str | None, str | None]:
     return model, None
 
 
+def _unwrap_graphql_response(response: object) -> dict[str, Any] | None:
+    """Return the first GraphQL response object, if its envelope is valid."""
+    if not isinstance(response, dict):
+        return None
+    if ARRAY_WRAPPER not in response:
+        return response
+    wrapped = response[ARRAY_WRAPPER]
+    if isinstance(wrapped, list) and wrapped and isinstance(wrapped[0], dict):
+        return wrapped[0]
+    return None
+
+
 def check_and_log_graphql_errors(
     query_name: str, graphql_response: dict[str, Any]
 ) -> bool:
-    """Check for GraphQL errors and log them.
+    """Log GraphQL errors without server-supplied messages or paths.
 
-    Returns True if errors were found, False otherwise.
+    The query name must be a trusted, caller-defined label. A malformed response
+    envelope is handled by the caller's structural validation. An invalid errors
+    field is treated as an error.
     """
-    if graphql_response.get(ARRAY_WRAPPER):
-        errors = graphql_response[ARRAY_WRAPPER][0].get("errors", [])
-    else:
-        errors = graphql_response.get("errors", [])
-
-    if not errors:
+    response = _unwrap_graphql_response(graphql_response)
+    if response is None:
         return False
 
-    for error in errors:
-        msg = error.get("message", "Unknown error")
-        path = error.get("path", "Unknown path")
-        _LOGGER.error("Error running query: %s - %s for path %s", query_name, msg, path)
+    errors = response.get("errors", [])
+    if not isinstance(errors, list):
+        _LOGGER.error("Malformed GraphQL errors in %s", query_name)
+        return True
 
-    return True
+    for _ in errors:
+        _LOGGER.error("Error running query: %s", query_name)
+
+    return bool(errors)
 
 
 def validate_graphql_endpoint_shape(
     query_name: str, endpoint_resp: dict[str, Any]
 ) -> list[dict[str, Any]] | None:
-    """Return the endpoints of a GraphQL listEndpoints response."""
+    """Return valid endpoint objects without logging the response payload."""
+    response = _unwrap_graphql_response(endpoint_resp)
     try:
-        response = endpoint_resp
-        if ARRAY_WRAPPER in response:
-            response = response[ARRAY_WRAPPER][0]
-        endpoints = response["data"]["listEndpoints"]["endpoints"]
+        endpoints = response["data"]["listEndpoints"]["endpoints"] if response else None
     except (KeyError, IndexError, TypeError):
         endpoints = None
 
-    if not isinstance(endpoints, list):
-        _LOGGER.error(
-            "Malformed endpoint data received in %s: %s",
-            query_name,
-            scrub_fields(endpoint_resp),
-        )
+    if not isinstance(endpoints, list) or not all(
+        isinstance(endpoint, dict) for endpoint in endpoints
+    ):
+        _LOGGER.error("Malformed endpoint data received in %s", query_name)
         return None
 
     return endpoints
