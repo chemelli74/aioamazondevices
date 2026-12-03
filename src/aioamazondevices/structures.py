@@ -13,7 +13,12 @@ from typing import Any
 
 @dataclass
 class AmazonSaveDataConfig:
-    """Configuration for saving raw HTTP responses to disk (debug only)."""
+    """Configuration for optional HTTP response diagnostics (debug only).
+
+    The callback receives the output path, diagnostic data, a target identifier
+    and a content type. Diagnostic data need not be the original HTTP response.
+    Callback implementations must treat all received data as potentially sensitive.
+    """
 
     path: PathLike[str]
     callback: (
