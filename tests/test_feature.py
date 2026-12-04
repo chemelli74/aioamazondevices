@@ -4,7 +4,7 @@
 """Tests for endpoint feature control in AmazonFeatureHandler."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,13 +14,21 @@ import pytest
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.exceptions import CannotSetFeature
 from aioamazondevices.implementation.feature import OPERATION_NAME
-from aioamazondevices.structures import AmazonDevice, AmazonDeviceFeature
+from aioamazondevices.structures import (
+    AmazonDevice,
+    AmazonDeviceFeature,
+    AmazonRTCSession,
+)
 
 from .const import FIXTURES_DIR, TEST_SERIAL_1
 
 ENDPOINT_ID = "amzn1.alexa.endpoint.00000000-0000-0000-0000-000000000000"
 INVALID_ENDPOINT_ID = "amzn1.alexa.endpoint.123"
 DEVICE_NAME = f"Echo {TEST_SERIAL_1}"
+RTC_SESSION_ID = "2ab54ad2-9600-4f33-a72e-3c77a0ef2534"
+RTC_SESSION_DOMAIN = "amzn1.alexa.rtc.session.test"
+RTC_OFFER_SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n"
+RTC_ANSWER_SDP = "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n"
 MALFORMED = "Malformed response received setting"
 
 type JsonBody = dict[str, Any] | list[dict[str, Any]]
@@ -35,6 +43,18 @@ def _fixture(name: str) -> list[dict[str, Any]]:
 def _result(result: dict[str, Any] | list[Any] | None) -> list[dict[str, Any]]:
     """Wrap a setEndpointFeatures result in a GraphQL response."""
     return [{"data": {OPERATION_NAME: result}}]
+
+
+def _success(response_payload: Mapping[str, object] | None) -> list[dict[str, Any]]:
+    """Build a successful feature operation response with a response payload."""
+    return _result(
+        {
+            "featureControlResponses": [
+                {"code": "SUCCESS", "responsePayload": response_payload}
+            ],
+            "errors": [],
+        }
+    )
 
 
 def _feature(*operations: str) -> AmazonDeviceFeature:
@@ -63,6 +83,9 @@ def device(make_device: Callable[..., AmazonDevice]) -> AmazonDevice:
     device.features = {
         "toggle": {"11": toggle, "21": toggle},
         "power": {"": _feature("turnOn", "turnOff")},
+    }
+    device.unsupported_features = {
+        "rtcSession": {"": _feature("initiateSessionWithOffer", "disconnectSession")}
     }
     return device
 
@@ -177,6 +200,107 @@ async def test_set_feature_sends_payload(
 
 
 @pytest.mark.anyio
+async def test_initiate_rtc_session_returns_sdp_answer(
+    api: AmazonEchoApi,
+    device: AmazonDevice,
+    mock_feature_response: Callable[[JsonBody], AsyncMock],
+) -> None:
+    """RTC initiation supports an operation-only feature and returns its answer."""
+    response_payload = {
+        "type": "AnswerGeneratedForSessionResponse",
+        "sessionId": RTC_SESSION_ID,
+        "sessionDomain": RTC_SESSION_DOMAIN,
+        "answer": {"format": "SDP", "value": RTC_ANSWER_SDP},
+    }
+    session_request = mock_feature_response(_success(response_payload))
+
+    session = await api.initiate_rtc_session(device, RTC_SESSION_ID, RTC_OFFER_SDP)
+
+    assert session == AmazonRTCSession(
+        session_id=RTC_SESSION_ID,
+        session_domain=RTC_SESSION_DOMAIN,
+        answer_sdp=RTC_ANSWER_SDP,
+    )
+    assert _sent_request(session_request) == {
+        "endpointId": ENDPOINT_ID,
+        "featureName": "rtcSession",
+        "featureOperationName": "initiateSessionWithOffer",
+        "payload": {
+            "sessionId": RTC_SESSION_ID,
+            "offer": {"format": "SDP", "value": RTC_OFFER_SDP},
+        },
+    }
+
+
+@pytest.mark.anyio
+async def test_disconnect_rtc_session(
+    api: AmazonEchoApi,
+    device: AmazonDevice,
+    mock_feature_response: Callable[[JsonBody], AsyncMock],
+) -> None:
+    """RTC disconnection sends the session identifier."""
+    session_request = mock_feature_response(_success(None))
+
+    await api.disconnect_rtc_session(device, RTC_SESSION_ID)
+
+    assert _sent_request(session_request) == {
+        "endpointId": ENDPOINT_ID,
+        "featureName": "rtcSession",
+        "featureOperationName": "disconnectSession",
+        "payload": {"sessionId": RTC_SESSION_ID},
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "response_payload",
+    [
+        pytest.param(None, id="missing-payload"),
+        pytest.param({"sessionId": 1}, id="invalid-session-id"),
+        pytest.param(
+            {"sessionId": RTC_SESSION_ID, "sessionDomain": 1},
+            id="invalid-session-domain",
+        ),
+        pytest.param(
+            {
+                "sessionId": RTC_SESSION_ID,
+                "sessionDomain": RTC_SESSION_DOMAIN,
+                "answer": "invalid",
+            },
+            id="invalid-answer",
+        ),
+        pytest.param(
+            {
+                "sessionId": RTC_SESSION_ID,
+                "sessionDomain": RTC_SESSION_DOMAIN,
+                "answer": {"format": "JSON", "value": RTC_ANSWER_SDP},
+            },
+            id="non-sdp-answer",
+        ),
+        pytest.param(
+            {
+                "sessionId": RTC_SESSION_ID,
+                "sessionDomain": RTC_SESSION_DOMAIN,
+                "answer": {"format": "SDP", "value": 1},
+            },
+            id="invalid-sdp-value",
+        ),
+    ],
+)
+async def test_initiate_rtc_session_rejects_malformed_response(
+    api: AmazonEchoApi,
+    device: AmazonDevice,
+    mock_feature_response: Callable[[JsonBody], AsyncMock],
+    response_payload: Mapping[str, object] | None,
+) -> None:
+    """RTC initiation rejects responses without a valid SDP answer."""
+    mock_feature_response(_success(response_payload))
+
+    with pytest.raises(CannotSetFeature, match="Malformed RTC session response"):
+        await api.initiate_rtc_session(device, RTC_SESSION_ID, RTC_OFFER_SDP)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("request_args", "message"),
     [
@@ -233,6 +357,11 @@ async def test_set_feature_rejected(
             _result({"featureControlResponses": [None]}),
             MALFORMED,
             id="control-response-not-dict",
+        ),
+        pytest.param(
+            _result({"featureControlResponses": [{"responsePayload": "invalid"}]}),
+            MALFORMED,
+            id="response-payload-not-dict",
         ),
         pytest.param(
             _result({"errors": [{}]}),
