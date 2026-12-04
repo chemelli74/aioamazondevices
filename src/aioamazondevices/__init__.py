@@ -3,7 +3,7 @@
 
 """aioamazondevices library."""
 
-__version__ = "18.0.4"
+__version__ = "18.0.5"
 
 
 from .api import AmazonEchoApi
