@@ -4,9 +4,9 @@
 """Tests for the media player features of AmazonMediaHandler and AmazonEchoApi."""
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from http import HTTPMethod
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, call
 
 import pytest
@@ -20,7 +20,11 @@ from aioamazondevices.const.http import (
     URI_MEDIA_STATE,
     URI_MUSIC_PROVIDERS,
 )
-from aioamazondevices.exceptions import InvalidInputError
+from aioamazondevices.exceptions import (
+    CannotConnect,
+    CannotRetrieveData,
+    InvalidInputError,
+)
 from aioamazondevices.structures import (
     AmazonDevice,
     AmazonMediaControls,
@@ -37,6 +41,8 @@ from .const import (
     TEST_SERIAL_3,
     TEST_SERIAL_GROUP,
 )
+
+MARKER = "synthetic-private-media-marker"
 
 EMPTY_MEDIA_STATE = AmazonMediaState(
     player_state=None,
@@ -552,3 +558,324 @@ async def test_api_music_providers_returns_handler_providers(
     mock_json_response({ARRAY_WRAPPER: [_music_provider(TEST_MUSIC_PROVIDER_ID)]})
 
     assert list(await api.music_providers) == [TEST_MUSIC_PROVIDER_ID]
+
+
+@pytest.mark.anyio
+async def test_music_provider_metadata_not_logged(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Keep valid providers and suppress private response data in diagnostics."""
+    valid = _music_provider(MARKER, display_name=MARKER)
+    mock_json_response(
+        {
+            ARRAY_WRAPPER: [
+                None,
+                MARKER,
+                {**valid, "supportedProperties": AmazonSequenceType.Music},
+                {**valid, "supportedProperties": []},
+                {**valid, "id": []},
+                {**valid, "displayName": {}},
+                {**valid, "availability": MARKER},
+                {**valid, "id": "missing-data", "providerData": None},
+                {
+                    **valid,
+                    "id": "invalid-default",
+                    "providerData": {"isDefaultMusicProvider": "true"},
+                },
+                valid,
+            ],
+            "private": MARKER,
+        }
+    )
+    providers = await api.music_providers
+    assert providers == {
+        key: AmazonMusicProvider(key, MARKER, "AVAILABLE", False)
+        for key in (MARKER, "missing-data", "invalid-default")
+    }
+    assert "Music providers updated" in debug_logs.text
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("response", [{}, {ARRAY_WRAPPER: MARKER}])
+async def test_invalid_provider_envelope_preserves_cache(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+    response: dict[str, Any],
+) -> None:
+    """A malformed provider envelope must not overwrite the existing cache."""
+    handler = api._media_handler
+    original = {MARKER: AmazonMusicProvider(MARKER, MARKER, "AVAILABLE", True)}
+    handler._music_providers = original
+    mock_json_response(response)
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon music providers"):
+        await handler.update_music_providers()
+    assert handler._music_providers is original
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [None, MARKER, {}])
+async def test_invalid_volume_envelope_preserves_cache(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    value: object,
+) -> None:
+    """An invalid volume collection is not a successful empty sync."""
+    handler = api._media_handler
+    original = {TEST_SERIAL_1: AmazonVolumeState(10, False)}
+    handler._device_volumes = original
+    mock_json_response({"volumes": value})
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon device volumes"):
+        await handler.sync_device_volumes()
+    assert handler._device_volumes is original
+
+
+@pytest.mark.anyio
+async def test_malformed_volume_entries_are_skipped(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Reject invalid serials, numeric types, ranges and mute flags."""
+    invalid: dict[str, Any] = {
+        "dsn": MARKER,
+        "speakerVolume": 30,
+        "speakerMuted": False,
+    }
+    mock_json_response(
+        {
+            "volumes": [
+                None,
+                {**invalid, "dsn": []},
+                {**invalid, "dsn": " "},
+                {"dsn": MARKER, "speakerMuted": False},
+                {"dsn": MARKER, "speakerVolume": 30},
+                {**invalid, "speakerVolume": True},
+                {**invalid, "speakerVolume": "30"},
+                {**invalid, "speakerVolume": 30.0},
+                {**invalid, "speakerVolume": -1},
+                {**invalid, "speakerVolume": 101},
+                {**invalid, "speakerMuted": MARKER},
+                {**invalid, "dsn": TEST_SERIAL_1},
+                {"dsn": TEST_SERIAL_2, "speakerVolume": 0, "speakerMuted": True},
+                {"dsn": TEST_SERIAL_3, "speakerVolume": None, "speakerMuted": None},
+            ]
+        }
+    )
+    assert await api._media_handler.device_volumes == {
+        TEST_SERIAL_1: AmazonVolumeState(30, False),
+        TEST_SERIAL_2: AmazonVolumeState(0, True),
+        TEST_SERIAL_3: AmazonVolumeState(None, None),
+    }
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_malformed_media_sessions_preserve_valid_endpoints(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Only valid serial identifiers can become session keys."""
+    session: dict[str, Any] = {
+        "endpointList": [
+            None,
+            {"id": MARKER},
+            {"id": {"deviceSerialNumber": []}},
+            {"id": {"deviceSerialNumber": " "}},
+            {"id": {"deviceSerialNumber": TEST_SERIAL_1}},
+        ],
+        "nowPlayingData": {"playerState": "PLAYING"},
+    }
+    mock_json_response({"mediaSessionList": [None, {"endpointList": MARKER}, session]})
+    assert await api._media_handler._get_media_states(make_device(TEST_SERIAL_1)) == {
+        TEST_SERIAL_1: session
+    }
+
+
+@pytest.mark.anyio
+async def test_invalid_media_envelope_preserves_cache(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Do not clear known states on an invalid session collection."""
+    handler = api._media_handler
+    original = {TEST_SERIAL_1: EMPTY_MEDIA_STATE}
+    handler._media_states = original
+    mock_json_response({"mediaSessionList": MARKER})
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon media sessions"):
+        await handler.sync_media_state(
+            {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+        )
+    assert handler._media_states is original
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [True, 1.5, "invalid", -1, "-1", [], None, "1.5"])
+async def test_invalid_media_progress_does_not_hide_other_metadata(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+    debug_logs: pytest.LogCaptureFixture,
+    value: object,
+) -> None:
+    """Reject invalid durations while preserving valid media and zero progress."""
+    mock_json_response(
+        {
+            "mediaSessionList": [
+                {
+                    "endpointList": [{"id": {"deviceSerialNumber": TEST_SERIAL_1}}],
+                    "nowPlayingData": {
+                        "playerState": "PLAYING",
+                        "mainArt": {"largeUrl": []},
+                        "infoText": {"title": MARKER, "subText1": []},
+                        "progress": {"mediaLength": value, "mediaProgress": 0},
+                        "transport": {"next": ["ENABLED"], "playPause": "ENABLED"},
+                        "provider": {"providerName": MARKER, "providerLogo": None},
+                    },
+                }
+            ]
+        }
+    )
+    handler = api._media_handler
+    await handler.sync_media_state(
+        {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+    )
+    state = (await handler.media_states)[TEST_SERIAL_1]
+    assert state.player_state == "PLAYING"
+    assert state.now_playing_title == MARKER
+    assert state.media_provider == MARKER
+    assert state.media_length is None
+    assert state.media_position == 0
+    assert state.now_playing_url is None
+    assert state.now_playing_line1 is None
+    assert state.media_provider_url is None
+    assert state.pause_enabled
+    assert not state.next_enabled
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+async def test_malformed_nested_media_metadata_is_ignored(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Optional nested values must not break another device's media state."""
+    mock_json_response(
+        {
+            "mediaSessionList": [
+                {
+                    "endpointList": [{"id": {"deviceSerialNumber": TEST_SERIAL_1}}],
+                    "nowPlayingData": MARKER,
+                },
+                {
+                    "endpointList": [{"id": {"deviceSerialNumber": TEST_SERIAL_2}}],
+                    "nowPlayingData": {
+                        "playerState": "PLAYING",
+                        "progress": [],
+                        "transport": None,
+                        "provider": MARKER,
+                        "infoText": 42,
+                        "mainArt": [],
+                    },
+                },
+            ]
+        }
+    )
+    handler = api._media_handler
+    await handler.sync_media_state(
+        {
+            serial: make_device(serial, media_player_supported=True)
+            for serial in (TEST_SERIAL_1, TEST_SERIAL_2)
+        }
+    )
+    states = await handler.media_states
+    assert (
+        dataclasses.replace(states[TEST_SERIAL_1], media_position_updated_at=None)
+        == EMPTY_MEDIA_STATE
+    )
+    assert (
+        dataclasses.replace(
+            states[TEST_SERIAL_2], media_position_updated_at=None, player_state=None
+        )
+        == EMPTY_MEDIA_STATE
+    )
+    assert states[TEST_SERIAL_2].player_state == "PLAYING"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["volumes", "sessions", "providers", "command"])
+async def test_media_rejects_non_alexa_origin(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """Every media HTTP request is confined to the Alexa role."""
+    monkeypatch.setattr(
+        type(api._session_state_data),
+        "alexa_website_url",
+        property(lambda _: URL("https://www.amazon.com")),
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    handler = api._media_handler
+    device = make_device(TEST_SERIAL_1)
+    operations: dict[str, Callable[[], Awaitable[object]]] = {
+        "volumes": handler.sync_device_volumes,
+        "sessions": lambda: handler._get_media_states(device),
+        "providers": handler.update_music_providers,
+        "command": lambda: handler.send_media_command(
+            device, AmazonMediaControls.Pause
+        ),
+    }
+    with pytest.raises(CannotConnect):
+        await operations[operation]()
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("serial", "device_type"), [("", "valid"), ("valid", " ")])
+async def test_media_invalid_device_identifiers(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+    serial: str,
+    device_type: str,
+) -> None:
+    """Invalid target identifiers are rejected before either device request."""
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    handler = api._media_handler
+    device = make_device(serial, device_type=device_type)
+    with pytest.raises(
+        InvalidInputError, match="Invalid Amazon media device identifier"
+    ):
+        await handler._get_media_states(device)
+    with pytest.raises(
+        InvalidInputError, match="Invalid Amazon media device identifier"
+    ):
+        await handler.send_media_command(device, AmazonMediaControls.Pause)
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_media_invalid_command(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject a malformed command without contacting the media endpoint."""
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    with pytest.raises(InvalidInputError, match="Invalid Amazon media command"):
+        await api._media_handler.send_media_command(
+            make_device(TEST_SERIAL_1), cast("AmazonMediaControls", MARKER)
+        )
+    request.assert_not_awaited()
