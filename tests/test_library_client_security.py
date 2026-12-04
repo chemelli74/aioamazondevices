@@ -121,7 +121,7 @@ def test_hidden_prompt_rejects_echo_fallback(monkeypatch: pytest.MonkeyPatch) ->
 
     def fallback(_prompt: str) -> str:
         warnings.warn("Cannot disable echo", getpass.GetPassWarning, stacklevel=2)
-        pytest.fail("Echo fallback must be interrupted")
+        raise AssertionError("Echo fallback must be interrupted")
 
     monkeypatch.setattr(getpass, "getpass", fallback)
     with pytest.raises(getpass.GetPassWarning):
