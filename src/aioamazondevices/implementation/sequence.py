@@ -8,7 +8,7 @@ from collections.abc import Generator
 from copy import deepcopy
 from http import HTTPMethod
 from itertools import groupby
-from typing import Any
+from typing import Any, TypeGuard
 
 import orjson
 from yarl import URL
@@ -20,14 +20,44 @@ from aioamazondevices.const.http import (
     URI_BEHAVIORS_PREVIEW,
 )
 from aioamazondevices.const.metadata import ALEXA_INFO_SKILLS, SEQUENCE_BATCH_DELAY
-from aioamazondevices.exceptions import CannotConnect
+from aioamazondevices.exceptions import (
+    CannotConnect,
+    CannotRetrieveData,
+    InvalidInputError,
+)
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
+from aioamazondevices.security import ALEXA_HOSTS, validate_https_url
 from aioamazondevices.structures import (
     AmazonDevice,
     AmazonSequenceNode,
     AmazonSequenceType,
 )
 from aioamazondevices.utils import _LOGGER, replace_routine_placeholders
+
+
+def _identifier(value: object) -> TypeGuard[str]:
+    """Require textual, nonempty device and provider identifiers."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_message(
+    device: AmazonDevice, message_type: object, message_body: object
+) -> None:
+    """Validate common message inputs without coercing text operations."""
+    if not _identifier(message_type):
+        raise ValueError("Message type is not recognised")
+    if not (_identifier(device.serial_number) and _identifier(device.device_type)):
+        raise InvalidInputError("Invalid Amazon sequence device identifier")
+    if message_type in (
+        AmazonSequenceType.Speak,
+        AmazonSequenceType.Announcement,
+        AmazonSequenceType.Sound,
+        AmazonSequenceType.Music,
+        AmazonSequenceType.TextCommand,
+        AmazonSequenceType.LaunchSkill,
+        AmazonSequenceType.Routines,
+    ) and not isinstance(message_body, str):
+        raise InvalidInputError("Invalid Amazon sequence message body")
 
 
 class AmazonSequenceHandler:
@@ -65,6 +95,14 @@ class AmazonSequenceHandler:
         """Return routines."""
         return list(self._routines.keys())
 
+    def _alexa_origin(self) -> URL:
+        """Restrict sequence requests to the Alexa service role."""
+        return validate_https_url(
+            self._session_state_data.alexa_website_url,
+            allowed_hosts=ALEXA_HOSTS,
+            origin_only=True,
+        )
+
     async def _post_sequences(self, sequences: list[AmazonSequenceNode]) -> None:
         """Send batched sequence operations to Amazon API.
 
@@ -95,9 +133,7 @@ class AmazonSequenceHandler:
         _LOGGER.debug("Sending sequence with %s operations", len(sequences))
         await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_BEHAVIORS_PREVIEW
-            ),
+            url=self._alexa_origin().joinpath(URI_BEHAVIORS_PREVIEW),
             input_data=node_data,
             json_data=True,
         )
@@ -129,6 +165,19 @@ class AmazonSequenceHandler:
             else:
                 yield from (sequence.operation_node for sequence in group)
 
+    def _routine_node(self, device: AmazonDevice, routine_name: str) -> dict[str, Any]:
+        """Resolve an enabled routine without exposing missing names."""
+        routine = self._routines.get(routine_name)
+        if not isinstance(routine, dict) or not isinstance(
+            start_node := routine.get("startNode"), dict
+        ):
+            raise InvalidInputError("Amazon routine is unavailable or invalid")
+        payload = deepcopy(start_node)
+        if payload:
+            _LOGGER.debug("Replacing routine sequence placeholders")
+            payload = replace_routine_placeholders(payload, device)
+        return payload
+
     def _build_operation_node(
         self,
         device: AmazonDevice,
@@ -143,16 +192,12 @@ class AmazonSequenceHandler:
         """
         if not self._session_state_data.login_stored_data:
             _LOGGER.warning("No login data available, cannot send message")
-            raise CannotConnect(
-                f"Cannot perform {message_type} on {device.serial_number} as not logged in"  # noqa: E501
-            )
+            raise CannotConnect("Cannot send message as not logged in")
+        _validate_message(device, message_type, message_body)
         payload: dict[str, Any]
 
         if message_type == AmazonSequenceType.Routines:
-            if payload := deepcopy(self._routines[str(message_body)].get("startNode")):
-                _LOGGER.debug("Replacing routine sequence placeholders")
-                payload = replace_routine_placeholders(payload, device)
-            return payload
+            return self._routine_node(device, str(message_body))
 
         base_payload = {
             "deviceType": device.device_type,
@@ -177,6 +222,13 @@ class AmazonSequenceHandler:
                 "skillId": "amzn1.ask.1p.saysomething",
             }
         elif message_type == AmazonSequenceType.Announcement:
+            if display_text is not None and not isinstance(display_text, str):
+                raise InvalidInputError("Invalid Amazon announcement display text")
+            if not all(
+                _identifier(serial) and (kind is None or _identifier(kind))
+                for serial, kind in device.device_cluster_members.items()
+            ):
+                raise InvalidInputError("Invalid Amazon announcement target")
             playback_devices: list[dict[str, str | None]] = [
                 {
                     "deviceSerialNumber": serial,
@@ -214,6 +266,8 @@ class AmazonSequenceHandler:
                 "skillId": "amzn1.ask.1p.sound",
             }
         elif message_type == AmazonSequenceType.Music:
+            if not _identifier(music_provider_id):
+                raise InvalidInputError("Invalid Amazon music provider identifier")
             payload = {
                 **base_payload,
                 "searchPhrase": message_body,
@@ -255,7 +309,7 @@ class AmazonSequenceHandler:
                 "skillId": "amzn1.ask.1p.alexadevicecontrols",
             }
         else:
-            raise ValueError(f"Message type <{message_type}> is not recognised")
+            raise ValueError("Message type is not recognised")
 
         return {
             "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
@@ -321,21 +375,26 @@ class AmazonSequenceHandler:
             try:
                 await self._post_sequences(nodes)
             except Exception:  # noqa: BLE001
-                _LOGGER.exception("Failed to send batch of %d operations", len(nodes))
+                _LOGGER.error("Failed to send batch of %d operations", len(nodes))
 
     async def update_routines(self) -> None:
         """Update list of enabled routines for the account."""
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.GET,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url, URI_BEHAVIORS_AUTOMATIONS
-            ),
+            url=self._alexa_origin().joinpath(URI_BEHAVIORS_AUTOMATIONS),
         )
         resp_json = await self._http_wrapper.response_to_json(
             raw_resp, "routines", content_type=HTTP_CONTENT_TYPE_STREAM
         )
-        self._routines = {
-            routine["name"]: routine["sequence"]
-            for routine in resp_json.get(ARRAY_WRAPPER, [])
-            if routine["status"] == "ENABLED"
-        }
+        entries = resp_json.get(ARRAY_WRAPPER, [])
+        if not isinstance(entries, list):
+            raise CannotRetrieveData("Invalid Amazon routines response")
+        routines: dict[str, Any] = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("status") != "ENABLED":
+                continue
+            if _identifier(name := entry.get("name")) and isinstance(
+                routine := entry.get("sequence"), dict
+            ):
+                routines[name] = routine
+        self._routines = routines

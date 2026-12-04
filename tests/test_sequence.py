@@ -6,7 +6,7 @@
 import asyncio
 from collections.abc import Callable
 from http import HTTPMethod
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, call
 
 import orjson
@@ -16,7 +16,11 @@ from yarl import URL
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.http import ARRAY_WRAPPER, URI_BEHAVIORS_PREVIEW
 from aioamazondevices.const.metadata import ALEXA_INFO_SKILLS
-from aioamazondevices.exceptions import CannotConnect, InvalidInputError
+from aioamazondevices.exceptions import (
+    CannotConnect,
+    CannotRetrieveData,
+    InvalidInputError,
+)
 from aioamazondevices.implementation import sequence
 from aioamazondevices.structures import (
     AmazonDevice,
@@ -32,6 +36,7 @@ from .const import (
     TEST_SERIAL_2,
 )
 
+MARKER = "synthetic-private-sequence-marker"
 OPAQUE_NODE = "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode"
 PARALLEL_NODE = "com.amazon.alexa.behaviors.model.ParallelNode"
 
@@ -505,3 +510,295 @@ async def test_call_routine_uses_default_device(
     send_message.assert_awaited_once_with(
         default_device, AmazonSequenceType.Routines, "Morning", None
     )
+
+
+@pytest.mark.anyio
+async def test_sequence_login_failure_is_private(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Neither device identifier nor message type appears in login errors."""
+    with pytest.raises(CannotConnect, match="as not logged in") as caught:
+        api._sequence_handler._build_operation_node(make_device(MARKER), MARKER, MARKER)
+    assert MARKER not in str(caught.value)
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize("message_type", [MARKER, [], None])
+async def test_sequence_unknown_type_is_private(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    message_type: object,
+) -> None:
+    """Unknown message types raise the existing error without echoing input."""
+    with pytest.raises(ValueError, match=r"^Message type is not recognised$"):
+        api._sequence_handler._build_operation_node(
+            make_device(TEST_SERIAL_1), cast("str", message_type), MARKER
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize(("serial", "device_type"), [("", "valid"), ("valid", " ")])
+async def test_sequence_invalid_device(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    serial: str,
+    device_type: str,
+) -> None:
+    """Invalid device identifiers must not enter the batch."""
+    handler = api._sequence_handler
+    with pytest.raises(InvalidInputError, match="Invalid Amazon sequence device"):
+        await handler.send_message(
+            make_device(serial, device_type=device_type),
+            AmazonSequenceType.Speak,
+            MARKER,
+        )
+    assert not handler._buffer
+    assert not handler._tasks
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize(
+    "message_type",
+    [
+        AmazonSequenceType.Speak,
+        AmazonSequenceType.Announcement,
+        AmazonSequenceType.Sound,
+        AmazonSequenceType.Music,
+        AmazonSequenceType.TextCommand,
+        AmazonSequenceType.LaunchSkill,
+        AmazonSequenceType.Routines,
+    ],
+)
+async def test_sequence_text_operations_require_text(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    message_type: AmazonSequenceType,
+) -> None:
+    """Do not coerce non-text bodies into commands or routine names."""
+    with pytest.raises(InvalidInputError, match="Invalid Amazon sequence message body"):
+        await api._sequence_handler.send_message(
+            make_device(TEST_SERIAL_1), message_type, 42.0
+        )
+    assert not api._sequence_handler._buffer
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize("provider", [None, "", " "])
+async def test_sequence_music_requires_provider(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    provider: str | None,
+) -> None:
+    """Reject missing music provider identifiers without enqueuing."""
+    with pytest.raises(InvalidInputError, match="Invalid Amazon music provider"):
+        await api._sequence_handler.send_message(
+            make_device(TEST_SERIAL_1), AmazonSequenceType.Music, MARKER, provider
+        )
+    assert not api._sequence_handler._buffer
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+async def test_sequence_announcement_invalid_display(
+    api: AmazonEchoApi, make_device: Callable[..., AmazonDevice]
+) -> None:
+    """Reject invalid display text without changing spoken content."""
+    with pytest.raises(InvalidInputError, match="Invalid Amazon announcement display"):
+        await api._sequence_handler.send_message(
+            make_device(TEST_SERIAL_1),
+            AmazonSequenceType.Announcement,
+            MARKER,
+            display_text=cast("str", 42),
+        )
+    assert not api._sequence_handler._buffer
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize("members", [{"": None}, {TEST_SERIAL_1: " "}])
+async def test_sequence_announcement_invalid_target(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    members: dict[str, str | None],
+) -> None:
+    """Reject the complete announcement rather than silently dropping a target."""
+    device = make_device(TEST_SERIAL_1)
+    device.device_cluster_members = members
+    with pytest.raises(InvalidInputError, match="Invalid Amazon announcement target"):
+        await api._sequence_handler.send_message(
+            device, AmazonSequenceType.Announcement, MARKER
+        )
+    assert not api._sequence_handler._buffer
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+async def test_sequence_announcement_preserves_optional_member_type(
+    api: AmazonEchoApi, make_device: Callable[..., AmazonDevice]
+) -> None:
+    """A member with unknown device type retains the original payload semantics."""
+    device = make_device(TEST_SERIAL_1)
+    device.device_cluster_members = {
+        TEST_SERIAL_1: TEST_DEVICE_TYPE,
+        TEST_SERIAL_2: None,
+    }
+    node = api._sequence_handler._build_operation_node(
+        device, AmazonSequenceType.Announcement, MARKER
+    )
+    assert node["operationPayload"]["target"]["devices"] == [
+        {"deviceSerialNumber": TEST_SERIAL_1, "deviceTypeId": TEST_DEVICE_TYPE},
+        {"deviceSerialNumber": TEST_SERIAL_2, "deviceTypeId": None},
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize("routine", [None, MARKER, {}, {"startNode": MARKER}])
+async def test_sequence_unavailable_routine_is_private(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    routine: object,
+) -> None:
+    """A missing or invalid routine raises a neutral error, not a raw KeyError."""
+    handler = api._sequence_handler
+    handler._routines = {} if routine is None else {MARKER: routine}
+    with pytest.raises(
+        InvalidInputError, match="Amazon routine is unavailable or invalid"
+    ):
+        await handler.send_message(
+            make_device(TEST_SERIAL_1), AmazonSequenceType.Routines, MARKER
+        )
+    assert not handler._buffer
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entries", [None, MARKER, {}])
+async def test_sequence_invalid_routine_envelope_keeps_cache(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    entries: object,
+) -> None:
+    """A malformed routine collection does not replace the previous cache."""
+    handler = api._sequence_handler
+    original: dict[str, Any] = {MARKER: {"startNode": {}}}
+    handler._routines = original
+    mock_json_response({ARRAY_WRAPPER: entries})
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon routines response"):
+        await handler.update_routines()
+    assert handler._routines is original
+
+
+@pytest.mark.anyio
+async def test_sequence_routine_entries_are_filtered(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Keep valid routine data without logging names or malformed entries."""
+    valid = {"name": MARKER, "status": "ENABLED", "sequence": {"startNode": {}}}
+    mock_json_response(
+        {
+            ARRAY_WRAPPER: [
+                None,
+                MARKER,
+                {**valid, "status": "DISABLED"},
+                {**valid, "name": []},
+                {**valid, "name": " "},
+                {**valid, "sequence": MARKER},
+                valid,
+            ]
+        }
+    )
+    await api.update_routines()
+    assert api.routines == [MARKER]
+    assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://www.amazon.com",
+        "http://alexa.amazon.com",
+        "https://alexa.amazon.com/path",
+    ],
+)
+async def test_sequence_rejects_wrong_origin(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    """Neither fetching nor posting routines may leave the Alexa role."""
+    monkeypatch.setattr(
+        type(api._session_state_data),
+        "alexa_website_url",
+        property(lambda _: URL(origin)),
+    )
+    request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "session_request", request)
+    handler = api._sequence_handler
+    with pytest.raises(CannotConnect):
+        await handler.update_routines()
+    with pytest.raises(CannotConnect):
+        await handler._post_sequences(
+            [_node(make_device(TEST_SERIAL_1), AmazonSequenceType.Speak, MARKER)]
+        )
+    request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+async def test_sequence_batch_error_has_no_traceback(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    post_sequences: AsyncMock,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Failed batches disclose only counts, and subsequent batches still run."""
+    post_sequences.side_effect = [RuntimeError(MARKER), None]
+    handler = api._sequence_handler
+    device = make_device(TEST_SERIAL_1)
+    await handler.send_message(device, AmazonSequenceType.Speak, MARKER)
+    await _wait_for_batches(api)
+    await handler.send_message(device, AmazonSequenceType.Speak, "Later")
+    await _wait_for_batches(api)
+    expected_batch_count = 2
+    assert post_sequences.await_count == expected_batch_count
+    assert MARKER not in debug_logs.text
+    records = [
+        record
+        for record in debug_logs.records
+        if "Failed to send batch" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert records[0].exc_info is None
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+async def test_sequence_batch_cancellation_propagates(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    post_sequences: AsyncMock,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Cancellation during posting is not swallowed or logged as a batch failure."""
+    handler = api._sequence_handler
+    handler._buffer.append(
+        _node(make_device(TEST_SERIAL_1), AmazonSequenceType.Speak, MARKER)
+    )
+    post_sequences.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await handler._process_batch()
+    assert not handler._batch_pending
+    assert not handler._buffer
+    assert "Failed to send batch" not in debug_logs.text
