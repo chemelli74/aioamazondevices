@@ -136,8 +136,13 @@ async def test_password_cleared_before_otp_and_code_not_logged(
     )
 
     async def submit(
-        *, method: str, url: URL, input_data: dict[str, str]
+        *,
+        method: str,
+        url: URL,
+        input_data: dict[str, str],
+        fail_fast: bool,
     ) -> tuple[BeautifulSoup, MagicMock]:
+        assert fail_fast is True
         assert api._session_state_data.login_password == ""
         assert method == "post"
         assert url == SIGNIN

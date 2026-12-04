@@ -220,7 +220,12 @@ async def test_login_interactive_oauth(
     result = await login._login_mode_interactive_oauth("123456")
 
     assert result["authorization_code"] == "AN1"
-    _, email, password, otp = session_request.await_args_list
+    initial, email, password, otp = session_request.await_args_list
+    assert initial.kwargs.get("fail_fast", False) is False
+    assert initial.kwargs.get("follow_redirects", True) is True
+    for request in (email, password, otp):
+        assert request.kwargs["fail_fast"] is True
+        assert request.kwargs.get("follow_redirects", True) is True
     assert email.kwargs["url"] == URL("https://www.amazon.com/ax/claim?arb=ARB")
     assert email.kwargs["input_data"]["email"] == TEST_EMAIL
     assert "password" not in email.kwargs["input_data"]
@@ -461,6 +466,8 @@ async def test_register_device(
         "customer_info": {"home_region": "NA"},
     }
     (request,) = session_request.await_args_list
+    assert request.kwargs["fail_fast"] is True
+    assert request.kwargs["follow_redirects"] is False
     assert request.kwargs["method"] == HTTPMethod.POST
     assert request.kwargs["url"] == URL("https://api.amazon.com/auth/register")
     body = request.kwargs["input_data"]
@@ -520,6 +527,8 @@ async def test_register_device_capabilities(
         url=URL("https://api.amazonalexa.com/v1/devices/@self/capabilities"),
         input_data=DEVICE_CAPABILITIES,
         json_data=True,
+        fail_fast=True,
+        follow_redirects=False,
         extended_headers={"Authorization": "Bearer FRESH"},
     )
 

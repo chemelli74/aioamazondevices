@@ -88,6 +88,8 @@ async def test_update_lists(
         url=_lists_url(api, "fetch", None),
         input_data={},
         json_data=True,
+        fail_fast=False,
+        follow_redirects=True,
     )
 
 
@@ -131,6 +133,8 @@ async def test_get_list_items(
         url=_lists_url(api, f"{TEST_LIST_ID}/items/fetch", {"limit": 100}),
         input_data={},
         json_data=True,
+        fail_fast=False,
+        follow_redirects=True,
     )
 
 
@@ -224,6 +228,8 @@ async def test_item_changes(
         url=_lists_url(api, path, query),
         input_data=input_data,
         json_data=True,
+        fail_fast=True,
+        follow_redirects=False,
     )
 
 

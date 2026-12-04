@@ -82,6 +82,8 @@ class AlexaCommunicationsHandler:
             url=url,
             input_data=payload,
             json_data=True,
+            fail_fast=True,
+            follow_redirects=False,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
         )
 

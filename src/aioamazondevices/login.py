@@ -283,6 +283,8 @@ class AmazonLogin:
                 ),
                 input_data=body,
                 json_data=True,
+                fail_fast=True,
+                follow_redirects=False,
             )
         except CannotRetrieveData:
             raw_resp = None
@@ -343,6 +345,8 @@ class AmazonLogin:
             ),
             input_data=DEVICE_CAPABILITIES,
             json_data=True,
+            fail_fast=True,
+            follow_redirects=False,
             extended_headers={"Authorization": f"Bearer {token}"},
         )
 
@@ -417,6 +421,7 @@ class AmazonLogin:
             method=login_method,
             url=login_url,
             input_data=login_inputs,
+            fail_fast=True,
         )
 
         del login_inputs
@@ -478,6 +483,7 @@ class AmazonLogin:
                 method=login_method,
                 url=login_url,
                 input_data=login_inputs,
+                fail_fast=True,
             )
             del login_inputs
             self._check_login_error(login_soup)

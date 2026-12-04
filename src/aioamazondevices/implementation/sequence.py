@@ -136,6 +136,8 @@ class AmazonSequenceHandler:
             url=self._alexa_origin().joinpath(URI_BEHAVIORS_PREVIEW),
             input_data=node_data,
             json_data=True,
+            fail_fast=True,
+            follow_redirects=False,
         )
 
     def _optimise_sequence_nodes(

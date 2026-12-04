@@ -211,6 +211,8 @@ async def test_refresh_data(
     assert await api._http_wrapper.refresh_data(data_type) == expected
 
     assert session_request.await_args is not None
+    assert session_request.await_args.kwargs["fail_fast"] is True
+    assert session_request.await_args.kwargs["follow_redirects"] is False
     assert session_request.await_args.kwargs["input_data"]["source_token"] == (
         TEST_REFRESH_TOKEN
     )

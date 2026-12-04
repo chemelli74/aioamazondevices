@@ -320,6 +320,8 @@ class AmazonHttpWrapper:
             url=URL.joinpath(self._session_state_data.global_amazon_api_url, URI_TOKEN),
             input_data=data,
             json_data=False,
+            fail_fast=True,
+            follow_redirects=False,
         )
 
         if raw_resp.status != HTTPStatus.OK:
@@ -403,7 +405,7 @@ class AmazonHttpWrapper:
             return HTTPMethod.GET
         return method
 
-    async def _request_with_redirects(
+    async def _request_with_redirects(  # noqa: PLR0913
         self,
         method: str,
         url: URL,
@@ -411,8 +413,9 @@ class AmazonHttpWrapper:
         headers: dict[str, str],
         *,
         has_extended_headers: bool,
+        follow_redirects: bool,
     ) -> tuple[ClientResponse, bool]:
-        """Follow only validated redirects, never replay a body across origins."""
+        """Follow validated redirects only when explicitly permitted."""
         hop = 0
         while True:
             request_headers = headers.copy()
@@ -466,6 +469,8 @@ class AmazonHttpWrapper:
                     ):
                         raise CannotConnect("Untrusted cross-origin Amazon redirect")
                     headers = self._request_headers(None)
+                if not follow_redirects:
+                    raise CannotConnect("Amazon redirect not followed")
                 method, url = next_method, target
                 hop += 1
             finally:
@@ -480,10 +485,16 @@ class AmazonHttpWrapper:
         *,
         fail_fast: bool,
         has_extended_headers: bool,
+        follow_redirects: bool,
     ) -> tuple[ClientResponse, bool]:
         for delay in () if fail_fast else (2, 5):
             response, redirected = await self._request_with_redirects(
-                method, url, data, headers, has_extended_headers=has_extended_headers
+                method,
+                url,
+                data,
+                headers,
+                has_extended_headers=has_extended_headers,
+                follow_redirects=follow_redirects,
             )
             if response.status not in _RETRY_STATUSES:
                 return response, redirected
@@ -491,7 +502,12 @@ class AmazonHttpWrapper:
             _LOGGER.info("Sleeping before retrying Amazon API call")
             await asyncio.sleep(delay)
         return await self._request_with_redirects(
-            method, url, data, headers, has_extended_headers=has_extended_headers
+            method,
+            url,
+            data,
+            headers,
+            has_extended_headers=has_extended_headers,
+            follow_redirects=follow_redirects,
         )
 
     async def _check_response_status(
@@ -545,8 +561,14 @@ class AmazonHttpWrapper:
         extended_headers: dict[str, str] | None = None,
         *,
         fail_fast: bool = False,
+        follow_redirects: bool = True,
     ) -> tuple[BeautifulSoup, ClientResponse]:
-        """Return parsed HTML and a fully read response from a trusted destination."""
+        """Return parsed HTML and a fully read response.
+
+        Set fail_fast to disable status-based retries.
+        Set follow_redirects to False to prevent redirect follow-up requests.
+        Authentication redirects still raise CannotAuthenticate.
+        """
         url = self._validate_request_url(url)
         method = method.upper()
         if method not in {
@@ -572,6 +594,7 @@ class AmazonHttpWrapper:
                 headers,
                 fail_fast=fail_fast,
                 has_extended_headers=bool(extended_headers),
+                follow_redirects=follow_redirects,
             )
             try:
                 await self._check_response_status(response, url, redirected=redirected)

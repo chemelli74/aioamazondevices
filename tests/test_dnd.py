@@ -108,6 +108,8 @@ async def test_set_do_not_disturb(
             "enabled": enable,
         },
         json_data=True,
+        fail_fast=True,
+        follow_redirects=False,
     )
 
 

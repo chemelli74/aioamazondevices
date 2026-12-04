@@ -419,6 +419,8 @@ async def test_handler_send_media_command_posts_command(
         ),
         input_data={"type": "PauseCommand"},
         json_data=True,
+        fail_fast=True,
+        follow_redirects=False,
     )
 
 

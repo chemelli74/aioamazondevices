@@ -536,3 +536,89 @@ async def test_json_error_does_not_retain_raw_exception(api: AmazonEchoApi) -> N
         await api._http_wrapper.response_to_json(response, MARKER)
     assert str(caught.value) == "Response not in JSON format"
     assert caught.value.__context__ is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("fail_fast", [False, True])
+async def test_redirect_policy_blocks_follow_up(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    *,
+    fail_fast: bool,
+) -> None:
+    """Redirect blocking is independent of status-based retries."""
+    first = _response(ALEXA, status, location="/redirected")
+    request = AsyncMock(return_value=first)
+    wrapper = api._http_wrapper
+    monkeypatch.setattr(wrapper._session, "request", request)
+
+    with pytest.raises(CannotConnect, match="Amazon redirect not followed"):
+        await wrapper.session_request(
+            HTTPMethod.POST,
+            ALEXA,
+            {"value": MARKER},
+            json_data=True,
+            fail_fast=fail_fast,
+            follow_redirects=False,
+        )
+
+    request.assert_awaited_once()
+    first.release.assert_called_once()
+    first.read.assert_not_awaited()
+
+    assert request.await_args is not None
+    assert request.await_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.anyio
+async def test_redirect_policy_preserves_reauthentication(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking redirects still recognizes an expired Alexa session."""
+    first = _response(ALEXA, 302, location=str(RETAIL))
+    request = AsyncMock(return_value=first)
+    wrapper = api._http_wrapper
+    monkeypatch.setattr(wrapper._session, "request", request)
+
+    with pytest.raises(CannotAuthenticate):
+        await wrapper.session_request(
+            HTTPMethod.POST,
+            ALEXA,
+            {"value": MARKER},
+            json_data=True,
+            fail_fast=True,
+            follow_redirects=False,
+        )
+
+    request.assert_awaited_once()
+    first.release.assert_called_once()
+    first.read.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_redirect_policy_accepts_direct_success(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct successful response remains usable."""
+    response = _response(ALEXA)
+    request = AsyncMock(return_value=response)
+    wrapper = api._http_wrapper
+    monkeypatch.setattr(wrapper._session, "request", request)
+
+    _, result = await wrapper.session_request(
+        HTTPMethod.POST,
+        ALEXA,
+        {"value": MARKER},
+        json_data=True,
+        fail_fast=True,
+        follow_redirects=False,
+    )
+
+    assert result is response
+    request.assert_awaited_once()
+    response.read.assert_awaited_once()
+    response.release.assert_not_called()

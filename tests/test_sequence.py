@@ -312,6 +312,8 @@ async def test_post_sequences_groups_devices_in_parallel(
         api._session_state_data.alexa_website_url, URI_BEHAVIORS_PREVIEW
     )
     assert kwargs["json_data"] is True
+    assert kwargs["fail_fast"] is True
+    assert kwargs["follow_redirects"] is False
     input_data = kwargs["input_data"]
     assert input_data["behaviorId"] == "PREVIEW"
     assert input_data["status"] == "ENABLED"

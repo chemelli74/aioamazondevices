@@ -38,6 +38,8 @@ async def test_restart_device(
 
     assert session_request.await_args is not None
     kwargs = session_request.await_args.kwargs
+    assert kwargs["fail_fast"] is True
+    assert kwargs["follow_redirects"] is False
     assert kwargs["url"] == logged_in._session_state_data.alexa_website_url.joinpath(
         URI_REBOOT.format(device_type=TEST_DEVICE_TYPE, serial_number=TEST_SERIAL_1)
     )

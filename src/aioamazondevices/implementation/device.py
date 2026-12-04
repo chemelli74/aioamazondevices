@@ -622,6 +622,8 @@ class AmazonDeviceHandler:
                 url=url,
                 input_data=payload,
                 json_data=True,
+                fail_fast=True,
+                follow_redirects=False,
                 extended_headers={
                     "Authorization": f"Bearer {access_token}",
                     "User-Agent": REQUEST_AGENT["Amazon"],

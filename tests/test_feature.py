@@ -98,6 +98,8 @@ def mock_feature_response(
 def _sent_request(session_request: AsyncMock) -> dict[str, Any]:
     """Return the single feature control request that was sent."""
     (request,) = session_request.await_args_list
+    assert request.kwargs["fail_fast"] is True
+    assert request.kwargs["follow_redirects"] is False
     payload = request.kwargs["input_data"]
     variables = payload[0]["variables"]["setEndpointFeaturesInput"]
     return dict(variables["featureControlRequests"][0])

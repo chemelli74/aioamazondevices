@@ -398,4 +398,6 @@ async def test_communication_accepts_all_dropin_enum_values(
     )
     request.assert_awaited_once()
     assert request.await_args is not None
+    assert request.await_args.kwargs["fail_fast"] is True
+    assert request.await_args.kwargs["follow_redirects"] is False
     assert request.await_args.kwargs["input_data"] == {"state": state.value}

@@ -44,8 +44,10 @@ class AmazonToDoHandler:
         path: str,
         query: dict[str, Any] | None = None,
         input_data: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
     ) -> ClientResponse:
-        """Call the Alexa lists API."""
+        """Call the lists API with a restrictive default write policy."""
         url = URL.joinpath(
             self._session_state_data.retail_site_url, URI_TODO_BASE, path
         )
@@ -55,13 +57,15 @@ class AmazonToDoHandler:
             url=url,
             input_data=input_data or {},  # API doesn't allow 'None'
             json_data=True,
+            fail_fast=not read_only,
+            follow_redirects=read_only,
         )
 
         return raw_response
 
     async def update_lists(self) -> None:
         """Fetch all available Alexa shopping lists and stores it."""
-        raw_resp = await self._call_lists_api(HTTPMethod.POST, "fetch")
+        raw_resp = await self._call_lists_api(HTTPMethod.POST, "fetch", read_only=True)
         response_json = await self._http_wrapper.response_to_json(
             raw_resp, "(todo)fetch"
         )
@@ -84,6 +88,7 @@ class AmazonToDoHandler:
             method=HTTPMethod.POST,
             path=f"{list_id}/items/fetch",
             query={"limit": limit},
+            read_only=True,
         )
 
         response_json = await self._http_wrapper.response_to_json(

@@ -337,4 +337,6 @@ class AmazonMediaHandler:
             url=url,
             input_data=payload,
             json_data=True,
+            fail_fast=True,
+            follow_redirects=False,
         )
