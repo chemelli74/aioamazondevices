@@ -81,7 +81,8 @@ async def test_communications_use_app_agent_and_other_requests_keep_browser(
         monkeypatch.setattr(
             api._http_wrapper, "_validate_request_url", validate_test_url
         )
-        handler._communication_site = server.make_url("/")
+        # Only the local transport test substitutes the communications origin.
+        monkeypatch.setattr(handler, "_communication_origin", lambda: origin)
         assert await handler.get_communication_preferences([device]) == {
             TEST_SERIAL_1: {"communications": "ON"}
         }
