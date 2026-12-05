@@ -27,11 +27,17 @@ from .const.http import (
 )
 from .const.metadata import (
     ALEXA_INFO_SKILLS,
+    VOLUME_DEBOUNCE_DELAY,
     VOLUME_MAX,
     VOLUME_MIN,
 )
 from .const.schedules import NOTIFICATION_DEBOUNCE_DELAY
-from .exceptions import CannotSetFeature, InvalidInputError, NoOnlineDevicesError
+from .exceptions import (
+    AmazonError,
+    CannotSetFeature,
+    InvalidInputError,
+    NoOnlineDevicesError,
+)
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from .implementation.dnd import AmazonDnDHandler
 from .implementation.history import AmazonHistoryHandler
@@ -154,6 +160,10 @@ class AmazonEchoApi:
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
+        # Per-device trailing debounce for set_device_volume: the latest queued
+        # value, and the sleeping task that will send it once changes settle.
+        self._pending_volumes: dict[str, tuple[AmazonDevice, int]] = {}
+        self._volume_debounce_tasks: dict[str, asyncio.Task[None]] = {}
         # keeps an older snapshot from reaching subscribers after a newer one
         self._notification_lock = asyncio.Lock()
         # the sync still inside its debounce window, and so still cancellable
@@ -417,6 +427,14 @@ class AmazonEchoApi:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._notification_debounce_task = None
 
+        # Drop any queued volume change still inside its debounce window.
+        volume_tasks = tuple(self._volume_debounce_tasks.values())
+        for task in volume_tasks:
+            task.cancel()
+        await asyncio.gather(*volume_tasks, return_exceptions=True)
+        self._volume_debounce_tasks.clear()
+        self._pending_volumes.clear()
+
         if (resync_task := self._resync_task) and not resync_task.done():
             resync_task.cancel()
             try:
@@ -551,19 +569,20 @@ class AmazonEchoApi:
                 volume = AmazonVolumeState(
                     payload.get("volumeSetting"), payload.get("isMuted")
                 )
-                # check if device is part of a cluster
                 self._media_handler.update_cached_device_volume(serial, volume)
-                if volume_device := self._device_handler.devices.get(serial):
-                    for parent_serial in volume_device.parent_clusters:
-                        if parent_cluster := self._device_handler.devices.get(
-                            parent_serial
-                        ):
-                            self._media_handler.update_cached_speaker_group_volume(
-                                parent_serial,
-                                list(parent_cluster.device_cluster_members),
-                            )
+                self._update_cached_parent_cluster_volumes(serial)
 
         await self._emit_volume_state_event()
+
+    def _update_cached_parent_cluster_volumes(self, serial: str) -> None:
+        """Recalculate the cached volume of the speaker groups a device is in."""
+        if volume_device := self._device_handler.devices.get(serial):
+            for parent_serial in volume_device.parent_clusters:
+                if parent_cluster := self._device_handler.devices.get(parent_serial):
+                    self._media_handler.update_cached_speaker_group_volume(
+                        parent_serial,
+                        list(parent_cluster.device_cluster_members),
+                    )
 
     async def _handle_eq_event_as_history_proxy(self) -> None:
         if not self.on_history_event.frozen:
@@ -746,14 +765,54 @@ class AmazonEchoApi:
         )
 
     async def set_device_volume(self, device: AmazonDevice, volume: int) -> None:
-        """Set device volume."""
+        """Queue a device volume change, debounced per device.
+
+        The volume is validated immediately, then queued and sent once changes
+        for the device settle: another change arriving within
+        VOLUME_DEBOUNCE_DELAY discards the earlier one, so only the last value
+        in a burst (e.g. a dragged slider) is sent. The method returns as soon
+        as the change is queued, so the send happens in the background and its
+        outcome is logged rather than raised.
+        """
         if not (VOLUME_MIN <= volume <= VOLUME_MAX):
             raise InvalidInputError(
                 f"Volume must be between {VOLUME_MIN} and {VOLUME_MAX}"
             )
-        await self._call_alexa_command_per_cluster_member(
-            device, AmazonSequenceType.Volume, str(volume)
+        serial = device.serial_number
+        self._pending_volumes[serial] = (device, volume)
+        # Restart the window: cancel the task still sleeping on the old value.
+        if existing := self._volume_debounce_tasks.get(serial):
+            existing.cancel()
+        self._volume_debounce_tasks[serial] = asyncio.create_task(
+            self._debounced_set_device_volume(serial)
         )
+
+    async def _debounced_set_device_volume(self, serial: str) -> None:
+        """Send the latest queued volume once changes for the device settle."""
+        try:
+            await asyncio.sleep(VOLUME_DEBOUNCE_DELAY)
+        except asyncio.CancelledError:
+            # Superseded by a newer volume change for the same device.
+            return
+        # Take ownership before yielding, so a later change starts a fresh task
+        # instead of cancelling this one mid-send.
+        if self._volume_debounce_tasks.get(serial) is asyncio.current_task():
+            del self._volume_debounce_tasks[serial]
+        pending = self._pending_volumes.pop(serial, None)
+        if pending is None:
+            return
+        device, volume = pending
+        # Held across the requests so a concurrent set cannot step from a stale
+        # cached volume.
+        async with self._device_volumes_lock:
+            try:
+                await self._media_handler.set_device_volume(device, volume)
+            except (AmazonError, ValueError) as err:
+                _LOGGER.warning("Failed to set volume for device %s: %s", serial, err)
+            finally:
+                # Members set before a failed request have a new cached volume.
+                for member_serial in device.device_cluster_members:
+                    self._update_cached_parent_cluster_volumes(member_serial)
 
     async def _call_alexa_command_per_cluster_member(
         self,
