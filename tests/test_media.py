@@ -541,6 +541,36 @@ async def test_send_media_command_stop_uses_sequence_per_member(
 
 
 @pytest.mark.anyio
+async def test_send_media_command_stop_skips_unaddressable_member(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    send_message: AsyncMock,
+    speaker_group: AmazonDevice,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """A cluster member missing from devices is skipped, not sent to."""
+    handler_command = AsyncMock()
+    monkeypatch.setattr(api._media_handler, "send_media_command", handler_command)
+    devices = api._device_handler.devices
+    # Amazon includes an extra member in the cluster but excludes it from devices.
+    speaker_group.device_cluster_members = {
+        TEST_SERIAL_1: None,
+        TEST_SERIAL_3: None,
+        TEST_SERIAL_2: None,
+    }
+    assert TEST_SERIAL_3 not in devices
+
+    await api.send_media_command(speaker_group, AmazonMediaControls.Stop)
+
+    handler_command.assert_not_awaited()
+    assert send_message.await_args_list == [
+        call(devices[TEST_SERIAL_1], AmazonSequenceType.Stop, "", None),
+        call(devices[TEST_SERIAL_2], AmazonSequenceType.Stop, "", None),
+    ]
+    assert f"Skipping cluster member {TEST_SERIAL_3}" in debug_logs.text
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "command",
     [
