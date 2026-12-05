@@ -25,6 +25,7 @@ from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateD
 from aioamazondevices.structures import (
     AmazonDevice,
     AmazonMediaControls,
+    AmazonMediaSession,
     AmazonMediaState,
     AmazonMusicProvider,
     AmazonSequenceType,
@@ -46,6 +47,7 @@ class AmazonMediaHandler:
         self._http_wrapper = http_wrapper
         self._music_providers: dict[str, AmazonMusicProvider] = {}
         self._device_volumes: dict[str, AmazonVolumeState] = {}
+        self._media_sessions: dict[str, AmazonMediaSession] = {}
         self._media_states: dict[str, AmazonMediaState] = {}
         self._media_states_lock = asyncio.Lock()
 
@@ -65,8 +67,13 @@ class AmazonMediaHandler:
 
     @property
     async def media_states(self) -> dict[str, AmazonMediaState]:
-        """Return media states."""
+        """Return media states, keyed by device serial."""
         return self._media_states
+
+    @property
+    def media_sessions(self) -> dict[str, AmazonMediaSession]:
+        """Return the tracked media sessions, keyed by session id."""
+        return self._media_sessions
 
     def update_cached_device_volume(
         self, device_serial: str, volume: AmazonVolumeState
@@ -162,10 +169,67 @@ class AmazonMediaHandler:
                 member_serial, AmazonVolumeState(volume, member_volume.is_muted)
             )
 
-    async def _get_media_states(self, device: AmazonDevice) -> dict[str, Any]:
-        """Get media state for devices.
+    @staticmethod
+    def _parse_now_playing(now_playing: dict[str, Any]) -> AmazonMediaState:
+        """Parse a nowPlayingData block into an AmazonMediaState."""
+        str_media_length = now_playing.get("progress", {}).get("mediaLength")
+        str_media_progress = now_playing.get("progress", {}).get("mediaProgress")
+        transport = now_playing.get("transport", {})
+        provider = now_playing.get("provider", {})
+        return AmazonMediaState(
+            player_state=now_playing.get("playerState"),
+            now_playing_url=now_playing.get("mainArt", {}).get("largeUrl"),
+            now_playing_title=now_playing.get("infoText", {}).get("title"),
+            now_playing_line1=now_playing.get("infoText", {}).get("subText1"),
+            now_playing_line2=now_playing.get("infoText", {}).get("subText2"),
+            next_enabled=transport.get("next") == "ENABLED",
+            previous_enabled=transport.get("previous") == "ENABLED",
+            pause_enabled=transport.get("playPause") == "ENABLED",
+            seek_forward_enabled=transport.get("seekForward") == "ENABLED",
+            seek_back_enabled=transport.get("seekBackward") == "ENABLED",
+            shuffle_enabled=transport.get("shuffle") == "ENABLED",
+            repeat_enabled=transport.get("repeat") == "ENABLED",
+            media_length=(
+                int(str_media_length) // 1000 if str_media_length is not None else None
+            ),
+            media_position=(
+                int(str_media_progress) // 1000
+                if str_media_progress is not None
+                else None
+            ),
+            media_position_updated_at=datetime.now(UTC),
+            media_provider=provider.get("providerName"),
+            media_provider_url=provider.get("providerLogo", {}).get("url"),
+        )
 
-        Whilst this takes a device as input it actually returns state for all devices.
+    @classmethod
+    def _build_session(cls, session: dict[str, Any]) -> AmazonMediaSession | None:
+        """Build a media session from one ``mediaSessionList`` entry."""
+        session_id = session.get("taskSessionId")
+        if not session_id:
+            return None
+
+        serials: list[str] = []
+        for endpoint in session.get("endpointList") or []:
+            serial = endpoint.get("id", {}).get("deviceSerialNumber")
+            if serial and serial not in serials:
+                serials.append(serial)
+            for member in endpoint.get("memberList") or []:
+                member_serial = member.get("deviceSerialNumber")
+                if member_serial and member_serial not in serials:
+                    serials.append(member_serial)
+
+        return AmazonMediaSession(
+            session_id=session_id,
+            device_serials=serials,
+            media_state=cls._parse_now_playing(session.get("nowPlayingData") or {}),
+        )
+
+    async def _fetch_media_sessions(self, device: AmazonDevice) -> list[dict[str, Any]]:
+        """Fetch the raw media session list.
+
+        Whilst this takes a device as input it actually returns the sessions
+        for all devices.
         """
         query_string = {
             "deviceSerialNumber": device.serial_number,
@@ -179,17 +243,34 @@ class AmazonMediaHandler:
         )
 
         json_data = await self._http_wrapper.response_to_json(raw_resp, "media state")
+        return json_data.get("mediaSessionList") or []
 
-        media_sessions = {}
-        for session in json_data.get("mediaSessionList") or []:
-            for session_device in session.get("endpointList") or []:
-                serial_num = session_device.get("id", {}).get("deviceSerialNumber")
-                media_sessions[serial_num] = session
+    def _resolve_media_states(self, devices: dict[str, AmazonDevice]) -> None:
+        """Recompute the serial-keyed media states from the tracked sessions.
 
-        return media_sessions
+        Every media player device gets an entry, idle ones an empty state. A
+        device can appear in more than one session (for example grouped and
+        standalone), but only one can be playing, so a PLAYING session takes
+        priority over any other for that device. Only serials of known devices
+        are kept.
+        """
+        states: dict[str, AmazonMediaState] = {
+            serial: self._parse_now_playing({})
+            for serial, device in devices.items()
+            if device.media_player_supported
+        }
+        for session in self._media_sessions.values():
+            is_playing = session.media_state.player_state == "PLAYING"
+            for serial in session.device_serials:
+                if serial not in devices:
+                    continue
+                existing = states.get(serial)
+                if existing is None or is_playing or existing.player_state != "PLAYING":
+                    states[serial] = session.media_state
+        self._media_states = states
 
     async def sync_media_state(self, devices: dict[str, AmazonDevice]) -> None:
-        """Sync media states."""
+        """Fully sync media sessions and states from the endpoint."""
         # serialize syncs (e.g. reconnect resync and push event), so that an
         # older response cannot replace the state from a newer one
         async with self._media_states_lock:
@@ -201,54 +282,32 @@ class AmazonMediaHandler:
                 device for device in devices.values() if device.media_player_supported
             )
         ):
+            self._media_sessions = {}
             self._media_states = {}
             return
 
         # the endpoint needs a device type / serial but returns all sessions
-        media_sessions = await self._get_media_states(media_devices[0])
-        if not media_sessions:
-            self._media_states = {}
-            return
+        session_list = await self._fetch_media_sessions(media_devices[0])
+        self._media_sessions = {
+            session.session_id: session
+            for raw_session in session_list
+            if (session := self._build_session(raw_session)) is not None
+        }
+        self._resolve_media_states(devices)
 
-        media_states: dict[str, AmazonMediaState] = {}
-        for device in media_devices:
-            serial_number = device.serial_number
-            now_playing = media_sessions.get(serial_number, {}).get(
-                "nowPlayingData", {}
-            )
-            str_media_length = now_playing.get("progress", {}).get("mediaLength")
-            str_media_progress = now_playing.get("progress", {}).get("mediaProgress")
-            transport = now_playing.get("transport", {})
-            provider = now_playing.get("provider", {})
-            media_states[serial_number] = AmazonMediaState(
-                player_state=now_playing.get("playerState"),
-                now_playing_url=now_playing.get("mainArt", {}).get("largeUrl"),
-                now_playing_title=now_playing.get("infoText", {}).get("title"),
-                now_playing_line1=now_playing.get("infoText", {}).get("subText1"),
-                now_playing_line2=now_playing.get("infoText", {}).get("subText2"),
-                next_enabled=transport.get("next") == "ENABLED",
-                previous_enabled=transport.get("previous") == "ENABLED",
-                pause_enabled=transport.get("playPause") == "ENABLED",
-                seek_forward_enabled=transport.get("seekForward") == "ENABLED",
-                seek_back_enabled=transport.get("seekBack") == "ENABLED",
-                shuffle_enabled=transport.get("shuffle") == "ENABLED",
-                repeat_enabled=transport.get("repeat") == "ENABLED",
-                media_length=(
-                    int(str_media_length) // 1000
-                    if str_media_length is not None
-                    else None
-                ),
-                media_position=(
-                    int(str_media_progress) // 1000
-                    if str_media_progress is not None
-                    else None
-                ),
-                media_position_updated_at=datetime.now(UTC),
-                media_provider=provider.get("providerName"),
-                media_provider_url=provider.get("providerLogo", {}).get("url"),
-            )
-
-        self._media_states = media_states
+    async def apply_now_playing_update(
+        self, payload: dict[str, Any], devices: dict[str, AmazonDevice]
+    ) -> None:
+        """Apply a NotifyNowPlayingUpdated push event."""
+        async with self._media_states_lock:
+            update = payload.get("update", {})
+            now_playing = update.get("update", {}).get("nowPlayingData")
+            session = self._media_sessions.get(update.get("taskSessionId"))
+            if session is None or not now_playing:
+                await self._sync_media_state(devices)
+                return
+            session.media_state = self._parse_now_playing(now_playing)
+            self._resolve_media_states(devices)
 
     async def update_music_providers(self) -> None:
         """Update availables music providers."""

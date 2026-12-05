@@ -515,8 +515,10 @@ class AmazonEchoApi:
                 await self._handle_volume_change_event(payload)
             case AmazonPushMessage.EqualizerStateChange.value:
                 await self._handle_eq_event_as_history_proxy()
-            case AmazonPushMessage.AudioPlayerState.value:
-                await self._handle_audio_player_state_event()
+            case AmazonPushMessage.MediaSessionsUpdated.value:
+                await self._handle_media_sessions_updated_event()
+            case AmazonPushMessage.NowPlayingUpdated.value:
+                await self._handle_now_playing_updated_event(payload)
             case AmazonPushMessage.ItemChange.value:
                 await self._handle_item_change_event(payload)
             case AmazonPushMessage.DoNotDisturbChange.value:
@@ -591,7 +593,7 @@ class AmazonEchoApi:
         vocal_history = await self._history_handler.get_vocal_history()
         await self._emit_history_event(vocal_history)
 
-    async def _handle_audio_player_state_event(self) -> None:
+    async def _handle_media_sessions_updated_event(self) -> None:
         if not self._device_handler.devices:
             _LOGGER.debug(
                 "Skipping media state sync for push event because devices "
@@ -600,6 +602,19 @@ class AmazonEchoApi:
             return
 
         await self._media_handler.sync_media_state(self._device_handler.devices)
+        await self._emit_media_state_event()
+
+    async def _handle_now_playing_updated_event(self, payload: dict[str, Any]) -> None:
+        if not self._device_handler.devices:
+            _LOGGER.debug(
+                "Skipping media state update for push event because devices "
+                "have not been loaded yet"
+            )
+            return
+
+        await self._media_handler.apply_now_playing_update(
+            payload, self._device_handler.devices
+        )
         await self._emit_media_state_event()
 
     async def _handle_notification_change_event(self) -> None:
