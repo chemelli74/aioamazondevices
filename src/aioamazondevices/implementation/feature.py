@@ -83,13 +83,13 @@ class AmazonFeatureHandler:
         except ValueError:
             error = CannotSetFeature(_MALFORMED_RESPONSE)
         else:
-            self._check_response(response)
+            self._check_response(response, request)
             return
         raise error
 
     @staticmethod
-    def _check_response(response: dict[str, Any]) -> None:
-        """Require a successful result without exposing request or response data."""
+    def _check_response(response: dict[str, Any], request: dict[str, Any]) -> None:
+        """Require one matching successful result without exposing private data."""
         if check_and_log_graphql_errors("MUTATION_SET_ENDPOINT_FEATURES", response):
             raise CannotSetFeature("Cannot set endpoint feature")
 
@@ -115,14 +115,25 @@ class AmazonFeatureHandler:
         responses = result.get("featureControlResponses")
         if responses is None or responses == []:
             raise CannotSetFeature("No response received setting endpoint feature")
-        if not isinstance(responses, list):
+        if not isinstance(responses, list) or len(responses) != 1:
             raise CannotSetFeature(_MALFORMED_RESPONSE)
-        for details in responses:
-            if not isinstance(details, dict):
-                raise CannotSetFeature(_MALFORMED_RESPONSE)
-            # Only SUCCESS is confirmed by the captured successful responses.
-            if details.get("code") != "SUCCESS":
-                raise CannotSetFeature(
-                    "Endpoint feature operation not confirmed successful"
-                )
+        details = responses[0]
+        if not isinstance(details, dict):
+            raise CannotSetFeature(_MALFORMED_RESPONSE)
+        # Only SUCCESS is confirmed by the captured successful responses.
+        if details.get("code") != "SUCCESS":
+            raise CannotSetFeature(
+                "Endpoint feature operation not confirmed successful"
+            )
+        expected = {
+            "endpointId": request["endpointId"],
+            "featureName": request["featureName"],
+            "instance": request.get("instance"),
+            "featureOperationName": request["featureOperationName"],
+        }
+        if any(
+            key not in details or details[key] != value
+            for key, value in expected.items()
+        ):
+            raise CannotSetFeature("Endpoint feature response does not match request")
         _LOGGER.debug("Endpoint feature operation succeeded")

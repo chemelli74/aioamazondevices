@@ -384,11 +384,16 @@ async def test_feature_requires_explicit_success(
     debug_logs: pytest.LogCaptureFixture,
     details: dict[str, Any],
 ) -> None:
-    """Every returned status must explicitly confirm success."""
+    """The single matching response must explicitly confirm success."""
     device.endpoint_id = MARKER
-    mock_feature_response(
-        _result({"featureControlResponses": [{"code": "SUCCESS"}, details]})
-    )
+    control = {
+        "endpointId": MARKER,
+        "featureName": "power",
+        "instance": None,
+        "featureOperationName": "turnOn",
+        **details,
+    }
+    mock_feature_response(_result({"featureControlResponses": [control]}))
     with pytest.raises(CannotSetFeature, match=UNCONFIRMED) as caught:
         await api.call_feature_operation(device, "power", "turnOn")
     assert MARKER not in str(caught.value)
@@ -458,8 +463,14 @@ async def test_feature_success_without_private_diagnostics(
         _result(
             {
                 "featureControlResponses": [
-                    {"code": "SUCCESS", "endpointId": MARKER},
-                    {"code": "SUCCESS", "message": MARKER},
+                    {
+                        "code": "SUCCESS",
+                        "endpointId": MARKER,
+                        "featureName": "power",
+                        "instance": None,
+                        "featureOperationName": "turnOn",
+                        "message": MARKER,
+                    },
                 ]
             }
         )
@@ -475,6 +486,79 @@ async def test_feature_success_without_private_diagnostics(
     }
     assert "Endpoint feature operation succeeded" in debug_logs.text
     assert MARKER not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        (field, missing, instance)
+        for field in ("endpointId", "featureName", "instance", "featureOperationName")
+        for missing in (False, True)
+        for instance in (None, "11")
+    ],
+)
+async def test_feature_response_must_match_request(
+    api: AmazonEchoApi,
+    device: AmazonDevice,
+    mock_feature_response: Callable[[JsonBody], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+    case: tuple[str, bool, str | None],
+) -> None:
+    """Even SUCCESS cannot confirm an absent or different request identity."""
+    field, missing, instance = case
+    feature = "power" if instance is None else "toggle"
+    control = {
+        "endpointId": ENDPOINT_ID,
+        "featureName": feature,
+        "instance": instance,
+        "featureOperationName": "turnOn",
+        "code": "SUCCESS",
+    }
+    if missing:
+        del control[field]
+    else:
+        control[field] = MARKER
+    request = mock_feature_response(_result({"featureControlResponses": [control]}))
+    with pytest.raises(
+        CannotSetFeature, match="response does not match request"
+    ) as caught:
+        await api.call_feature_operation(device, feature, "turnOn", instance=instance)
+    request.assert_awaited_once()
+    assert MARKER not in str(caught.value)
+    assert MARKER not in debug_logs.text
+    assert "Endpoint feature operation succeeded" not in debug_logs.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_feature_rejects_multiple_success_responses(
+    api: AmazonEchoApi,
+    device: AmazonDevice,
+    mock_feature_response: Callable[[JsonBody], AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+    duplicate: bool,
+) -> None:
+    """Two successful results cannot confirm a single submitted operation."""
+    first = {
+        "endpointId": ENDPOINT_ID,
+        "featureName": "power",
+        "instance": None,
+        "featureOperationName": "turnOn",
+        "code": "SUCCESS",
+    }
+    second = dict(first)
+    if not duplicate:
+        second["endpointId"] = MARKER
+    request = mock_feature_response(
+        _result({"featureControlResponses": [first, second]})
+    )
+    with pytest.raises(CannotSetFeature, match=MALFORMED) as caught:
+        await api.call_feature_operation(device, "power", "turnOn")
+    request.assert_awaited_once()
+    assert MARKER not in str(caught.value)
+    assert MARKER not in debug_logs.text
+    assert "Endpoint feature operation succeeded" not in debug_logs.text
 
 
 @pytest.mark.anyio
