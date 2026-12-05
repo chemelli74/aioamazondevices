@@ -35,6 +35,13 @@ from .const import TEST_ACCESS_TOKEN, TEST_CSRF, TEST_EMAIL, TEST_PASSWORD
 
 TEST_SESSION_TOKEN = "session-token-value"  # noqa: S105
 TEST_REFRESH_TOKEN = "refresh-token"  # noqa: S105
+SDP_ICE_VALUE = "rtc-private-value"
+SDP_ADDRESS = "192.0.2.123"
+SDP = (
+    "v=0\r\n"
+    f"a=ice-pwd:{SDP_ICE_VALUE}\r\n"
+    f"a=candidate:1 1 UDP 2122260223 {SDP_ADDRESS} 54400 typ host\r\n"
+)
 
 
 async def _status(request: web.Request) -> web.Response:
@@ -134,6 +141,40 @@ async def test_retry_behaviour(
     # aiohttp internals also yield with sleep(0), so only the delays are compared.
     assert [delay for delay in sleeps if delay] == expected_sleeps
     assert len(requests) == expected_requests
+
+
+@pytest.mark.anyio
+async def test_sdp_is_redacted_from_request_and_response_logs(
+    api: AmazonEchoApi, debug_logs: pytest.LogCaptureFixture
+) -> None:
+    """Send and receive the full SDP while leaving it out of the debug logs."""
+    request_payload = {"payload": {"offer": {"format": "SDP", "value": SDP}}}
+    response_payload = {"responsePayload": {"answer": {"format": "SDP", "value": SDP}}}
+    received_payloads: list[object] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        received_payloads.append(await request.json())
+        return web.json_response(response_payload)
+
+    app = web.Application()
+    app.router.add_post("/", handler)
+    async with TestServer(app) as server:
+        _, response = await api._http_wrapper.session_request(
+            HTTPMethod.POST,
+            server.make_url("/"),
+            input_data=request_payload,
+            json_data=True,
+        )
+        parsed_response = await api._http_wrapper.response_to_json(
+            response, "RTC session"
+        )
+
+    assert received_payloads == [request_payload]
+    assert parsed_response == response_payload
+    assert SDP_ICE_VALUE not in debug_logs.text
+    assert SDP_ADDRESS not in debug_logs.text
+    assert "'offer': '[REDACTED]'" in debug_logs.text
+    assert "'answer': '[REDACTED]'" in debug_logs.text
 
 
 @pytest.mark.anyio
