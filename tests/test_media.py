@@ -417,6 +417,79 @@ async def test_handler_send_media_command_posts_command(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("setting", "expected_payload"),
+    [
+        pytest.param(
+            True,
+            {"type": "ShuffleCommand", "shuffle": True},
+            id="shuffle-on",
+        ),
+        pytest.param(
+            False,
+            {"type": "ShuffleCommand", "shuffle": False},
+            id="shuffle-off",
+        ),
+    ],
+)
+async def test_handler_send_media_command_posts_setting(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+    setting: bool,
+    expected_payload: dict[str, Any],
+) -> None:
+    """A setting is added to the payload under the lower-cased command name."""
+    session_request = mock_json_response({})
+    media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
+    handler = api._media_handler
+
+    await handler.send_media_command(media_device, AmazonMediaControls.Shuffle, setting)
+
+    session_request.assert_awaited_once_with(
+        method=HTTPMethod.POST,
+        url=URL.joinpath(
+            handler._session_state_data.alexa_website_url, URI_MEDIA_CONTROL
+        ).with_query(
+            {
+                "deviceSerialNumber": TEST_SERIAL_1,
+                "deviceType": media_device.device_type,
+            }
+        ),
+        input_data=expected_payload,
+        json_data=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_handler_send_media_command_omits_setting_when_none(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Without a setting the payload carries only the command type."""
+    session_request = mock_json_response({})
+    media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
+    handler = api._media_handler
+
+    await handler.send_media_command(media_device, AmazonMediaControls.Shuffle)
+
+    session_request.assert_awaited_once_with(
+        method=HTTPMethod.POST,
+        url=URL.joinpath(
+            handler._session_state_data.alexa_website_url, URI_MEDIA_CONTROL
+        ).with_query(
+            {
+                "deviceSerialNumber": TEST_SERIAL_1,
+                "deviceType": media_device.device_type,
+            }
+        ),
+        input_data={"type": "ShuffleCommand"},
+        json_data=True,
+    )
+
+
+@pytest.mark.anyio
 async def test_send_media_command_stop_uses_sequence_per_member(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
@@ -439,14 +512,16 @@ async def test_send_media_command_stop_uses_sequence_per_member(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "command",
+    "command_setting",
     [
-        pytest.param(AmazonMediaControls.Play, id="play"),
-        pytest.param(AmazonMediaControls.Pause, id="pause"),
-        pytest.param(AmazonMediaControls.Next, id="next"),
-        pytest.param(AmazonMediaControls.Previous, id="previous"),
-        pytest.param(AmazonMediaControls.Rewind, id="rewind"),
-        pytest.param(AmazonMediaControls.FastForward, id="fast-forward"),
+        pytest.param((AmazonMediaControls.Play, None), id="play"),
+        pytest.param((AmazonMediaControls.Pause, None), id="pause"),
+        pytest.param((AmazonMediaControls.Next, None), id="next"),
+        pytest.param((AmazonMediaControls.Previous, None), id="previous"),
+        pytest.param((AmazonMediaControls.Rewind, None), id="rewind"),
+        pytest.param((AmazonMediaControls.FastForward, None), id="fast-forward"),
+        pytest.param((AmazonMediaControls.Shuffle, True), id="shuffle-on"),
+        pytest.param((AmazonMediaControls.Shuffle, False), id="shuffle-off"),
     ],
 )
 async def test_send_media_command_delegates_to_handler(
@@ -454,16 +529,17 @@ async def test_send_media_command_delegates_to_handler(
     monkeypatch: pytest.MonkeyPatch,
     send_message: AsyncMock,
     make_device: Callable[..., AmazonDevice],
-    command: AmazonMediaControls,
+    command_setting: tuple[AmazonMediaControls, bool | None],
 ) -> None:
-    """Commands other than Stop go to the media control endpoint."""
+    """Commands other than Stop go to the media control endpoint with the setting."""
+    command, setting = command_setting
     handler_command = AsyncMock()
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
     monkeypatch.setattr(api._media_handler, "send_media_command", handler_command)
 
-    await api.send_media_command(media_device, command)
+    await api.send_media_command(media_device, command, setting)
 
-    handler_command.assert_awaited_once_with(media_device, command)
+    handler_command.assert_awaited_once_with(media_device, command, setting)
     send_message.assert_not_awaited()
 
 

@@ -133,6 +133,7 @@ class AmazonMediaControls(StrEnum):
     Previous = "PreviousCommand"
     Rewind = "RewindCommand"
     FastForward = "ForwardCommand"
+    Shuffle = "ShuffleCommand"
 
 
 @dataclass
