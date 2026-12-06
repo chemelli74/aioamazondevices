@@ -15,7 +15,7 @@ import pytest
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.implementation.http2 import AmazonHTTP2Client
-from aioamazondevices.structures import AmazonDevice
+from aioamazondevices.structures import AmazonDevice, AmazonPushMessage
 
 from .const import TEST_SERIAL_1
 
@@ -300,3 +300,44 @@ async def test_cancelled_stop_is_propagated(
     stop.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stop
+
+
+@pytest.mark.anyio
+async def test_smart_home_only_processing(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only known smart-home invalidations and connection events are forwarded."""
+    api._session_state_data.login_stored_data = {"customer_info": {"home_region": "eu"}}
+    monkeypatch.setattr(AmazonHTTP2Client, "start_processing", AsyncMock())
+    monkeypatch.setattr(AmazonHTTP2Client, "stop_processing", AsyncMock())
+    callback = AsyncMock()
+    await api.start_http2_processing(MagicMock(), on_smart_home_change=callback)
+    client = api._http2_client
+    assert client is not None
+    await client.on_connected.send()
+    await client.on_reconnected.send()
+    await client.on_push_event.send(
+        AmazonPushMessage.SmartHome.value,
+        {"entity": {"id": "endpoint"}, "data": {"features": []}},
+    )
+    assert callback.await_args_list == [call(None), call(None), call("endpoint")]
+    for event_type, payload in (
+        ("unknown", {}),
+        (AmazonPushMessage.SmartHome.value, {}),
+        (AmazonPushMessage.SmartHome.value, {"entity": {"id": ""}, "data": {}}),
+        (AmazonPushMessage.SmartHome.value, {"entity": {"id": "endpoint"}}),
+        (AmazonPushMessage.SmartHome.value, {"entity": {"id": "endpoint"}, "data": {}}),
+    ):
+        await client.on_push_event.send(event_type, payload)
+    assert callback.await_args_list == [call(None), call(None), call("endpoint")]
+    await api.stop_http2_processing()
+    assert api._http2_client is None
+
+
+@pytest.mark.anyio
+async def test_login_data_snapshot_is_detached(api: AmazonEchoApi) -> None:
+    """Export an independent snapshot rather than live credential storage."""
+    api._session_state_data.login_stored_data = {"customer_info": {"home_region": "eu"}}
+    snapshot = api.login_data_snapshot()
+    snapshot["customer_info"]["home_region"] = "na"
+    assert api.login_data_snapshot()["customer_info"]["home_region"] == "eu"

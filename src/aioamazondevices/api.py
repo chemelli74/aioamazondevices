@@ -11,6 +11,7 @@ from collections.abc import Callable, Coroutine
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -496,6 +497,9 @@ class AmazonEchoApi:
         self,
         httpx_client: httpx.AsyncClient,
         on_reauth_required: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        *,
+        on_smart_home_change: Callable[[str | None], Coroutine[Any, Any, None]]
+        | None = None,
     ) -> asyncio.Task[None]:
         """Start HTTP2 background processing.
 
@@ -509,6 +513,10 @@ class AmazonEchoApi:
 
         Required for pushed sensors (e.g. temperature, air quality), which are
         only refreshed by push events.
+
+        With on_smart_home_change, only endpoint invalidations are delivered.
+        None signals a connection or reconnection. No unrelated device data
+        is fetched. Stop processing before changing the callback or mode.
         """
         if not self._http2_client:
             self._http2_client = AmazonHTTP2Client(
@@ -517,17 +525,54 @@ class AmazonEchoApi:
                 httpx_client=httpx_client,
                 on_reauth_required=on_reauth_required,
             )
-            self._http2_client.on_push_event.append(self._http2_push_event_handler)
+            if on_smart_home_change is None:
+                self._http2_client.on_push_event.append(self._http2_push_event_handler)
+                self._http2_client.on_connected.append(
+                    self._handle_notification_change_event
+                )
+                self._http2_client.on_reconnected.append(
+                    self._http2_reconnected_handler
+                )
+            else:
+                self._http2_client.on_push_event.append(
+                    partial(self._forward_smart_home_change, on_smart_home_change)
+                )
+                self._http2_client.on_connected.append(
+                    partial(on_smart_home_change, None)
+                )
+                self._http2_client.on_reconnected.append(
+                    partial(on_smart_home_change, None)
+                )
             self._http2_client.on_push_event.freeze()
-            # changes made before the stream opened were never pushed
-            self._http2_client.on_connected.append(
-                self._handle_notification_change_event
-            )
             self._http2_client.on_connected.freeze()
-            self._http2_client.on_reconnected.append(self._http2_reconnected_handler)
             self._http2_client.on_reconnected.freeze()
 
         return await self._http2_client.start_processing()
+
+    @staticmethod
+    async def _forward_smart_home_change(
+        callback: Callable[[str | None], Coroutine[Any, Any, None]],
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Forward only endpoint identifiers, never trust pushed property values."""
+        if event_type != AmazonPushMessage.SmartHome.value:
+            return
+        entity = payload.get("entity")
+        endpoint_id = entity.get("id") if isinstance(entity, dict) else None
+        state = payload.get("data")
+        if not _valid_identifier(endpoint_id) or not isinstance(state, dict):
+            return
+        if not isinstance(state.get("features"), list):
+            return
+        await callback(endpoint_id)
+
+    def login_data_snapshot(self) -> dict[str, Any]:
+        """Return an owned copy of current login data, including refreshed tokens.
+
+        The caller must protect these bearer credentials from logs and exports.
+        """
+        return deepcopy(self._session_state_data.login_stored_data)
 
     async def stop_http2_processing(self) -> None:
         """Stop HTTP2 background processing."""
