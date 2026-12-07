@@ -63,7 +63,7 @@ class AmazonNetworkHandler:
             refresh_successful, _ = await self._http_wrapper.refresh_data(
                 REFRESH_ACCESS_TOKEN
             )
-        except (CannotConnect, CannotRetrieveData):
+        except (CannotConnect, CannotRetrieveData, ValueError):
             # network info is optional, so a failure must not abort the refresh;
             # CannotAuthenticate still propagates, as it needs a new login
             _LOGGER.warning("Access token refresh failed, network info not updated")

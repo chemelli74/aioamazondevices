@@ -193,6 +193,10 @@ async def test_update_network_info_skips_unsupported_devices(
         pytest.param(
             ("refresh_data", CannotRetrieveData("boom")), id="token-refresh-failed"
         ),
+        pytest.param(
+            ("refresh_data", ValueError("Response with corrupted JSON format")),
+            id="token-refresh-malformed",
+        ),
     ],
 )
 async def test_update_network_info_keeps_cached_values(
