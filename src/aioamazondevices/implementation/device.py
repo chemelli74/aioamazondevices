@@ -383,6 +383,9 @@ class AmazonDeviceHandler:
             communication_settings={},
             # only devices-v2 devices can be spoken to, speaker groups aside
             voice_control_supported=bool(base) and family != SPEAKER_GROUP_FAMILY,
+            ip_address=None,
+            mac_address=None,
+            connection_type=None,
             features=features,
             unsupported_features=unsupported_features,
         )

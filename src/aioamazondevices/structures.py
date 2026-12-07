@@ -102,6 +102,9 @@ class AmazonDevice:
     media_player_supported: bool
     communication_settings: dict[str, str]
     voice_control_supported: bool
+    ip_address: str | None
+    mac_address: str | None
+    connection_type: str | None
     # features split by property: those with a sensor template for this device
     # type, then all the others, so a feature can be in both. Support depends
     # only on the template, not on the current value or a NOT_FOUND error.

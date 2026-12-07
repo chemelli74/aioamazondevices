@@ -150,6 +150,9 @@ def make_device() -> Callable[..., AmazonDevice]:
             communication_settings={},
             parent_clusters=[],
             voice_control_supported=voice_control_supported,
+            ip_address=None,
+            mac_address=None,
+            connection_type=None,
             features={},
             unsupported_features={},
         )
