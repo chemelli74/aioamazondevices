@@ -10,7 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import (
+    CannotAuthenticate,
+    CannotConnect,
+    CannotRetrieveData,
+)
 from aioamazondevices.implementation.network import NETWORK_INFO_CAPABILITY
 from aioamazondevices.structures import AmazonDevice
 
@@ -169,28 +173,92 @@ async def test_update_network_info_skips_unsupported_devices(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            ("session_request", CannotRetrieveData("boom")), id="request-failed"
+        ),
+        pytest.param(("session_request", CannotConnect("boom")), id="request-timeout"),
+        pytest.param(
+            ("session_request", CannotAuthenticate("Forbidden")), id="request-403"
+        ),
+        pytest.param(
+            ("response_to_json", ValueError("Response not in JSON format")),
+            id="malformed-response",
+        ),
+        pytest.param(
+            ("refresh_data", CannotConnect("boom")), id="token-refresh-timeout"
+        ),
+        pytest.param(
+            ("refresh_data", CannotRetrieveData("boom")), id="token-refresh-failed"
+        ),
+    ],
+)
 async def test_update_network_info_keeps_cached_values(
     logged_in: AmazonEchoApi,
     make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
+    failure: tuple[str, Exception],
 ) -> None:
-    """A failed request keeps the device's previous values."""
+    """A failure keeps the device's previous values instead of raising."""
     mock_json_response(NETWORK_INFO)
     handler = logged_in._network_handler
     await handler.update_network_info([make_networking_device(TEST_SERIAL_1)])
 
-    monkeypatch.setattr(
-        logged_in._http_wrapper,
-        "session_request",
-        AsyncMock(side_effect=CannotRetrieveData("boom")),
-    )
+    method, error = failure
+    monkeypatch.setattr(logged_in._http_wrapper, method, AsyncMock(side_effect=error))
     # a refresh rebuilds the devices, so the new one has no network info yet
     device = make_networking_device(TEST_SERIAL_1)
     await handler.update_network_info([device])
     handler.apply_network_info({TEST_SERIAL_1: device})
 
     assert device.ip_address == TEST_IP_ADDRESS
+
+
+@pytest.mark.anyio
+async def test_update_network_info_failed_request_continues(
+    logged_in: AmazonEchoApi,
+    make_networking_device: Callable[..., AmazonDevice],
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A device whose request fails does not stop the next device being updated."""
+    session_request = mock_json_response(NETWORK_INFO)
+    session_request.side_effect = [
+        CannotAuthenticate("Forbidden"),
+        session_request.return_value,
+    ]
+    devices = {
+        TEST_SERIAL_1: make_networking_device(TEST_SERIAL_1),
+        TEST_SERIAL_2: make_networking_device(TEST_SERIAL_2),
+    }
+    handler = logged_in._network_handler
+
+    await handler.update_network_info(list(devices.values()))
+    handler.apply_network_info(devices)
+
+    assert devices[TEST_SERIAL_1].ip_address is None
+    assert devices[TEST_SERIAL_2].ip_address == TEST_IP_ADDRESS
+
+
+@pytest.mark.anyio
+async def test_update_network_info_token_refresh_auth_error_raises(
+    logged_in: AmazonEchoApi,
+    make_networking_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected refresh token still raises, as it needs a new login."""
+    monkeypatch.setattr(
+        logged_in._http_wrapper,
+        "refresh_data",
+        AsyncMock(side_effect=CannotAuthenticate("Unauthorized")),
+    )
+
+    with pytest.raises(CannotAuthenticate):
+        await logged_in._network_handler.update_network_info(
+            [make_networking_device(TEST_SERIAL_1)]
+        )
 
 
 @pytest.mark.anyio

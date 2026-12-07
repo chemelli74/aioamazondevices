@@ -13,7 +13,11 @@ from aioamazondevices.const.http import (
     REQUEST_AGENT,
     URI_NETWORK_INFO,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import (
+    CannotAuthenticate,
+    CannotConnect,
+    CannotRetrieveData,
+)
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import AmazonDevice
 from aioamazondevices.utils import _LOGGER
@@ -55,9 +59,15 @@ class AmazonNetworkHandler:
         if not supported:
             return
 
-        refresh_successful, _ = await self._http_wrapper.refresh_data(
-            REFRESH_ACCESS_TOKEN
-        )
+        try:
+            refresh_successful, _ = await self._http_wrapper.refresh_data(
+                REFRESH_ACCESS_TOKEN
+            )
+        except (CannotConnect, CannotRetrieveData):
+            # network info is optional, so a failure must not abort the refresh;
+            # CannotAuthenticate still propagates, as it needs a new login
+            _LOGGER.warning("Access token refresh failed, network info not updated")
+            return
         if not refresh_successful:
             _LOGGER.warning("Access token refresh failed")
         access_token = self._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN]
@@ -80,13 +90,17 @@ class AmazonNetworkHandler:
                         "User-Agent": REQUEST_AGENT["Amazon"],
                     },
                 )
-            except CannotRetrieveData:
+                resp_json = await self._http_wrapper.response_to_json(
+                    resp, "network info"
+                )
+            # a 403 here is per device (e.g. unsupported or offline), not a
+            # session failure, which the device list request already surfaces
+            except (CannotAuthenticate, CannotConnect, CannotRetrieveData, ValueError):
                 _LOGGER.warning(
                     "Failed to refresh network info for device %s, used cached values.",
                     device.account_name,
                 )
                 continue
-            resp_json = await self._http_wrapper.response_to_json(resp, "network info")
 
             interfaces = resp_json.get("interfaces") or [{}]
             interface = interfaces[0]
