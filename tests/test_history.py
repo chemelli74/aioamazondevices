@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http import HTTPMethod
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from bs4 import BeautifulSoup
@@ -60,10 +60,23 @@ def _history_record(serial: str, timestamp: int, **fields: object) -> dict[str, 
     }
 
 
+def _now_ms() -> int:
+    """Return the current time as an Amazon history timestamp."""
+    return int(datetime.now(UTC).timestamp() * 1000)
+
+
+def _history_json(*records: dict[str, Any]) -> dict[str, Any]:
+    """Wrap vocal history records in a history response."""
+    return {"alexaHistoryRecords": list(records)}
+
+
 @pytest.fixture
 def handler(monkeypatch: pytest.MonkeyPatch) -> AmazonHistoryHandler:
     """Return a history handler that skips the backend refresh wait."""
     monkeypatch.setattr(history_module, "BACKEND_REFRESH_WAIT_SECONDS", 0)
+    monkeypatch.setattr(
+        history_module, "INCOMPLETE_RECORD_RETRY_WAIT_SECONDS", (0, 0, 0)
+    )
     return AmazonHistoryHandler(AsyncMock(), AsyncMock())
 
 
@@ -317,3 +330,88 @@ async def test_csrf_token_missing_raises(
 
     with pytest.raises(CannotRetrieveData, match="Cannot find anti-csrftoken-a2z"):
         await history_api._history_handler._update_vocal_history_token()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "incomplete_fetches",
+    [
+        pytest.param(1, id="complete-on-first-retry"),
+        pytest.param(3, id="complete-on-last-retry"),
+    ],
+)
+async def test_vocal_history_retries_incomplete_record(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    incomplete_fetches: int,
+) -> None:
+    """A new record without title nor subTitle is fetched again until complete."""
+    timestamp = _now_ms()
+    incomplete = _history_json(
+        _history_record(TEST_SERIAL_1, timestamp, title="", subTitle="", intent=None)
+    )
+    complete = _history_json(_history_record(TEST_SERIAL_1, timestamp))
+    vocal_history_json = AsyncMock(
+        side_effect=[incomplete] * incomplete_fetches + [complete]
+    )
+    monkeypatch.setattr(handler, "_vocal_history_json", vocal_history_json)
+
+    records = await handler.get_vocal_history()
+
+    assert records[TEST_SERIAL_1].title == f"record {timestamp}"
+    assert records[TEST_SERIAL_1].intent == "PlayMusicIntent"
+    assert vocal_history_json.await_args_list == [call()] * (incomplete_fetches + 1)
+
+
+@pytest.mark.anyio
+async def test_vocal_history_gives_up_on_incomplete_record(
+    handler: AmazonHistoryHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record still incomplete after every retry is returned as it is."""
+    timestamp = _now_ms()
+    vocal_history_json = AsyncMock(
+        return_value=_history_json(
+            _history_record(TEST_SERIAL_1, timestamp, title="", subTitle="")
+        )
+    )
+    monkeypatch.setattr(handler, "_vocal_history_json", vocal_history_json)
+
+    records = await handler.get_vocal_history()
+
+    assert records[TEST_SERIAL_1].title == ""
+    assert vocal_history_json.await_args_list == [call(), call(), call(), call()]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("age", "fields"),
+    [
+        pytest.param(
+            timedelta(minutes=5),
+            {"title": "", "subTitle": ""},
+            id="old-incomplete-record",
+        ),
+        pytest.param(timedelta(0), {"title": ""}, id="routine-reply-only"),
+        pytest.param(timedelta(0), {"subTitle": ""}, id="command-without-reply"),
+    ],
+)
+async def test_vocal_history_does_not_retry(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    age: timedelta,
+    fields: dict[str, Any],
+) -> None:
+    """Old records and records with a title or subTitle are not fetched again."""
+    timestamp = _now_ms() - int(age.total_seconds() * 1000)
+    vocal_history_json = AsyncMock(
+        return_value=_history_json(
+            _history_record(TEST_SERIAL_1, timestamp, **fields),
+            _history_record(TEST_SERIAL_2, _now_ms()),
+        )
+    )
+    monkeypatch.setattr(handler, "_vocal_history_json", vocal_history_json)
+
+    records = await handler.get_vocal_history()
+
+    assert set(records) == {TEST_SERIAL_1, TEST_SERIAL_2}
+    vocal_history_json.assert_awaited_once_with()

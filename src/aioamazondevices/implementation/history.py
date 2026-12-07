@@ -23,6 +23,11 @@ from aioamazondevices.structures import AmazonVocalRecord
 from aioamazondevices.utils import _LOGGER
 
 BACKEND_REFRESH_WAIT_SECONDS = 2
+# Amazon may return the newest record before it is complete (no title nor
+# subTitle yet), so it is fetched again after each of these waits
+INCOMPLETE_RECORD_RETRY_WAIT_SECONDS = (2, 3, 5)
+# Only records this recent are retried, so older empty ones cause no delay
+INCOMPLETE_RECORD_MAX_AGE = timedelta(minutes=2)
 
 
 class AmazonHistoryHandler:
@@ -82,8 +87,25 @@ class AmazonHistoryHandler:
         # Give backend the time to update
         await asyncio.sleep(BACKEND_REFRESH_WAIT_SECONDS)
 
-        history_json = await self._vocal_history_json()
+        records = self._parse_vocal_history(await self._vocal_history_json())
+        for wait in INCOMPLETE_RECORD_RETRY_WAIT_SECONDS:
+            incomplete = _recent_incomplete_serials(records)
+            if not incomplete:
+                break
+            _LOGGER.debug(
+                "Latest vocal record still incomplete for %s, retrying in %s s",
+                incomplete,
+                wait,
+            )
+            await asyncio.sleep(wait)
+            records = self._parse_vocal_history(await self._vocal_history_json())
 
+        return records
+
+    def _parse_vocal_history(
+        self, history_json: dict[str, Any]
+    ) -> dict[str, AmazonVocalRecord]:
+        """Return the latest vocal record of each device."""
         records: dict[str, AmazonVocalRecord] = {}
         for record in history_json["alexaHistoryRecords"]:
             _LOGGER.debug("Processing vocal history record: %s", record)
@@ -148,3 +170,15 @@ class AmazonHistoryHandler:
                 self._csrf_a2z_refresh_time = datetime.now(UTC)
                 return
         raise CannotRetrieveData("Cannot find anti-csrftoken-a2z token")
+
+
+def _recent_incomplete_serials(records: dict[str, AmazonVocalRecord]) -> list[str]:
+    """Return the devices whose latest record is recent but still incomplete."""
+    min_timestamp = (datetime.now(UTC) - INCOMPLETE_RECORD_MAX_AGE).timestamp() * 1000
+    return [
+        serial
+        for serial, record in records.items()
+        if not record.title
+        and not record.sub_title
+        and record.timestamp >= min_timestamp
+    ]
