@@ -19,7 +19,7 @@ from aioamazondevices.const.http import (
     URI_HISTORY_DATA,
     URI_HISTORY_FRONTEND,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotConnect, CannotRetrieveData
 from aioamazondevices.implementation import history as history_module
 from aioamazondevices.implementation.history import AmazonHistoryHandler
 from aioamazondevices.structures import AmazonVocalRecord
@@ -380,6 +380,39 @@ async def test_vocal_history_gives_up_on_incomplete_record(
 
     assert records[TEST_SERIAL_1].title == ""
     assert vocal_history_json.await_args_list == [call(), call(), call(), call()]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(CannotConnect("timeout"), id="cannot-connect"),
+        pytest.param(CannotRetrieveData("no token"), id="cannot-retrieve-data"),
+    ],
+)
+async def test_vocal_history_keeps_records_when_retry_fails(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """A failed retry returns the records already read instead of raising."""
+    timestamp = _now_ms()
+    vocal_history_json = AsyncMock(
+        side_effect=[
+            _history_json(
+                _history_record(TEST_SERIAL_1, timestamp, title="", subTitle="")
+            ),
+            error,
+        ]
+    )
+    monkeypatch.setattr(handler, "_vocal_history_json", vocal_history_json)
+
+    records = await handler.get_vocal_history()
+
+    assert records[TEST_SERIAL_1].timestamp == timestamp
+    assert vocal_history_json.await_args_list == [call(), call()]
+    assert "Vocal history retry failed" in caplog.text
 
 
 @pytest.mark.anyio

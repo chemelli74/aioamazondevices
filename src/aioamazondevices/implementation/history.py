@@ -17,7 +17,7 @@ from aioamazondevices.const.http import (
     URI_HISTORY_DATA,
     URI_HISTORY_FRONTEND,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotConnect, CannotRetrieveData
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import AmazonVocalRecord
 from aioamazondevices.utils import _LOGGER
@@ -98,7 +98,13 @@ class AmazonHistoryHandler:
                 wait,
             )
             await asyncio.sleep(wait)
-            records = self._parse_vocal_history(await self._vocal_history_json())
+            try:
+                history_json = await self._vocal_history_json()
+            except (CannotConnect, CannotRetrieveData) as err:
+                # Keep what the earlier read returned rather than losing it
+                _LOGGER.warning("Vocal history retry failed: %s", err)
+                break
+            records = self._parse_vocal_history(history_json)
 
         return records
 
