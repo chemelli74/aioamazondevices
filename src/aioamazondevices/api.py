@@ -101,9 +101,15 @@ class AmazonEchoApi:
             session_state_data=self._session_state_data,
         )
 
+        self._network_handler = AmazonNetworkHandler(
+            http_wrapper=self._http_wrapper,
+            session_state_data=self._session_state_data,
+        )
+
         self._device_handler = AmazonDeviceHandler(
             http_wrapper=self._http_wrapper,
             session_state_data=self._session_state_data,
+            network_handler=self._network_handler,
         )
 
         self._sensor_handler = AmazonSensorHandler(
@@ -147,11 +153,6 @@ class AmazonEchoApi:
         )
 
         self._communication_handler = AlexaCommunicationsHandler(
-            http_wrapper=self._http_wrapper,
-            session_state_data=self._session_state_data,
-        )
-
-        self._network_handler = AmazonNetworkHandler(
             http_wrapper=self._http_wrapper,
             session_state_data=self._session_state_data,
         )
@@ -308,9 +309,6 @@ class AmazonEchoApi:
                     self._device_handler.devices, self._device_handler.endpoint_states
                 )
                 self._sensor_resync_required = False
-            await self._network_handler.update_network_info(
-                list(self._device_handler.devices.values())
-            )
             await self._media_handler.update_music_providers()
             await self._sequence_handler.update_routines()
             await self._todo_handler.update_lists()
@@ -345,8 +343,6 @@ class AmazonEchoApi:
             )
         )
         self._update_device_settings(devices, communications)
-        # devices are rebuilt by a refresh, so always reapply network info
-        self._network_handler.apply_network_info(devices)
 
         # retry a resync that failed after an HTTP2 reconnect
         if self._sensor_resync_required:

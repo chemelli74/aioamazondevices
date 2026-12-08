@@ -48,30 +48,3 @@ async def test_refresh_resolves_default_device_from_endpoint_only_account(
     # not due again, so no refresh and no full sensor sync
     assert await api._refresh_basic_data() is False
     assert call_order == ["update_devices"]
-
-
-@pytest.mark.anyio
-async def test_refresh_updates_network_info_of_refreshed_devices(
-    api: AmazonEchoApi,
-    make_device: Callable[..., AmazonDevice],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Network info is requested once a day, for the devices just refreshed."""
-    device = make_device(TEST_SERIAL_1)
-
-    async def update_devices() -> None:
-        api._device_handler._final_devices[TEST_SERIAL_1] = device
-
-    update_network_info = AsyncMock()
-    monkeypatch.setattr(api._device_handler, "update_devices", update_devices)
-    monkeypatch.setattr(
-        api._network_handler, "update_network_info", update_network_info
-    )
-    monkeypatch.setattr(api._media_handler, "update_music_providers", AsyncMock())
-    monkeypatch.setattr(api._sequence_handler, "update_routines", AsyncMock())
-    monkeypatch.setattr(api._todo_handler, "update_lists", AsyncMock())
-
-    await api._refresh_basic_data()
-    await api._refresh_basic_data()
-
-    update_network_info.assert_awaited_once_with([device])

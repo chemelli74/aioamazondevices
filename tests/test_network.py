@@ -16,7 +16,7 @@ from aioamazondevices.exceptions import (
     CannotRetrieveData,
 )
 from aioamazondevices.implementation.network import NETWORK_INFO_CAPABILITY
-from aioamazondevices.structures import AmazonDevice
+from aioamazondevices.structures import AmazonNetworkInfo
 
 from .const import TEST_ACCESS_TOKEN, TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 
@@ -46,18 +46,18 @@ NETWORK_INFO = {
 }
 
 
-@pytest.fixture
-def make_networking_device(
-    make_device: Callable[..., AmazonDevice],
-) -> Callable[..., AmazonDevice]:
-    """Return a factory building a device that supports network info."""
-
-    def _make_networking_device(serial: str, *, online: bool = True) -> AmazonDevice:
-        return make_device(
-            serial, online=online, capabilities=[NETWORK_INFO_CAPABILITY]
-        )
-
-    return _make_networking_device
+def _base_device(
+    *, online: bool = True, capabilities: list[str] | None = None
+) -> dict[str, Any]:
+    """Build the `api/devices-v2/device` fields the handler reads."""
+    return {
+        "accountName": "Echo",
+        "capabilities": [NETWORK_INFO_CAPABILITY]
+        if capabilities is None
+        else capabilities,
+        "deviceType": TEST_DEVICE_TYPE,
+        "online": online,
+    }
 
 
 @pytest.mark.anyio
@@ -65,45 +65,63 @@ def make_networking_device(
     ("response", "expected"),
     [
         pytest.param(
-            NETWORK_INFO, (TEST_IP_ADDRESS, TEST_MAC_ADDRESS, "WIFI"), id="full"
+            NETWORK_INFO,
+            AmazonNetworkInfo([TEST_IP_ADDRESS], TEST_MAC_ADDRESS, "WIFI"),
+            id="full",
         ),
-        pytest.param({}, (None, None, None), id="no-interfaces"),
+        pytest.param({}, AmazonNetworkInfo([], None, None), id="no-interfaces"),
         pytest.param(
             {"interfaces": [{"macAddress": TEST_MAC_ADDRESS, "type": "WIFI"}]},
-            (None, TEST_MAC_ADDRESS, "WIFI"),
+            AmazonNetworkInfo([], TEST_MAC_ADDRESS, "WIFI"),
             id="no-addresses",
+        ),
+        pytest.param(
+            {
+                "interfaces": [
+                    {
+                        "addresses": [
+                            {"ip": "fe80::1/64"},
+                            {"ip": "fd00::1/64"},
+                            {"ip": f"{TEST_IP_ADDRESS}/24"},
+                            {"assignmentType": "DYNAMIC"},
+                        ],
+                        "macAddress": TEST_MAC_ADDRESS,
+                        "type": "WIFI",
+                    }
+                ]
+            },
+            AmazonNetworkInfo(
+                ["fe80::1", "fd00::1", TEST_IP_ADDRESS], TEST_MAC_ADDRESS, "WIFI"
+            ),
+            id="multiple-addresses-with-prefix",
         ),
     ],
 )
-async def test_update_network_info_sets_device_fields(
+async def test_update_network_info_sets_info(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     response: dict[str, Any],
-    expected: tuple[str | None, str | None, str | None],
+    expected: AmazonNetworkInfo,
 ) -> None:
-    """The first interface gives the IP address, MAC address and connection type."""
+    """The first interface gives all IP addresses, the MAC address and the type."""
     mock_json_response(response)
-    device = make_networking_device(TEST_SERIAL_1)
     handler = logged_in._network_handler
 
-    await handler.update_network_info([device])
-    handler.apply_network_info({TEST_SERIAL_1: device})
+    await handler.update_network_info({TEST_SERIAL_1: _base_device()})
 
-    assert (device.ip_address, device.mac_address, device.connection_type) == expected
+    assert handler.network_info == {TEST_SERIAL_1: expected}
 
 
 @pytest.mark.anyio
 async def test_update_network_info_request(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
 ) -> None:
     """The request uses the access token and does not retry."""
     session_request = mock_json_response(NETWORK_INFO)
 
     await logged_in._network_handler.update_network_info(
-        [make_networking_device(TEST_SERIAL_1)]
+        {TEST_SERIAL_1: _base_device()}
     )
 
     session_request.assert_awaited_once()
@@ -119,7 +137,6 @@ async def test_update_network_info_request(
 @pytest.mark.anyio
 async def test_update_network_info_failed_token_refresh(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -131,7 +148,7 @@ async def test_update_network_info_failed_token_refresh(
     )
 
     await logged_in._network_handler.update_network_info(
-        [make_networking_device(TEST_SERIAL_1)]
+        {TEST_SERIAL_1: _base_device()}
     )
 
     assert "Access token refresh failed" in caplog.text
@@ -143,33 +160,28 @@ async def test_update_network_info_failed_token_refresh(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "device_options",
+    "base_device",
     [
-        pytest.param({"capabilities": []}, id="no-capability"),
-        pytest.param(
-            {"online": False, "capabilities": [NETWORK_INFO_CAPABILITY]},
-            id="offline",
-        ),
+        pytest.param(_base_device(capabilities=[]), id="no-capability"),
+        pytest.param(_base_device(online=False), id="offline"),
     ],
 )
 async def test_update_network_info_skips_unsupported_devices(
     logged_in: AmazonEchoApi,
-    make_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
-    device_options: dict[str, Any],
+    base_device: dict[str, Any],
 ) -> None:
     """Unsupported devices are not requested, and the token is not refreshed."""
     session_request = mock_json_response(NETWORK_INFO)
     refresh_data = AsyncMock(return_value=(True, {}))
     monkeypatch.setattr(logged_in._http_wrapper, "refresh_data", refresh_data)
 
-    await logged_in._network_handler.update_network_info(
-        [make_device(TEST_SERIAL_1, **device_options)]
-    )
+    await logged_in._network_handler.update_network_info({TEST_SERIAL_1: base_device})
 
     session_request.assert_not_awaited()
     refresh_data.assert_not_awaited()
+    assert logged_in._network_handler.network_info == {}
 
 
 @pytest.mark.anyio
@@ -201,7 +213,6 @@ async def test_update_network_info_skips_unsupported_devices(
 )
 async def test_update_network_info_keeps_cached_values(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
     failure: tuple[str, Exception],
@@ -209,22 +220,18 @@ async def test_update_network_info_keeps_cached_values(
     """A failure keeps the device's previous values instead of raising."""
     mock_json_response(NETWORK_INFO)
     handler = logged_in._network_handler
-    await handler.update_network_info([make_networking_device(TEST_SERIAL_1)])
+    await handler.update_network_info({TEST_SERIAL_1: _base_device()})
 
     method, error = failure
     monkeypatch.setattr(logged_in._http_wrapper, method, AsyncMock(side_effect=error))
-    # a refresh rebuilds the devices, so the new one has no network info yet
-    device = make_networking_device(TEST_SERIAL_1)
-    await handler.update_network_info([device])
-    handler.apply_network_info({TEST_SERIAL_1: device})
+    await handler.update_network_info({TEST_SERIAL_1: _base_device()})
 
-    assert device.ip_address == TEST_IP_ADDRESS
+    assert handler.network_info[TEST_SERIAL_1].ip_addresses == [TEST_IP_ADDRESS]
 
 
 @pytest.mark.anyio
 async def test_update_network_info_failed_request_continues(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
 ) -> None:
     """A device whose request fails does not stop the next device being updated."""
@@ -233,23 +240,18 @@ async def test_update_network_info_failed_request_continues(
         CannotAuthenticate("Forbidden"),
         session_request.return_value,
     ]
-    devices = {
-        TEST_SERIAL_1: make_networking_device(TEST_SERIAL_1),
-        TEST_SERIAL_2: make_networking_device(TEST_SERIAL_2),
-    }
     handler = logged_in._network_handler
 
-    await handler.update_network_info(list(devices.values()))
-    handler.apply_network_info(devices)
+    await handler.update_network_info(
+        {TEST_SERIAL_1: _base_device(), TEST_SERIAL_2: _base_device()}
+    )
 
-    assert devices[TEST_SERIAL_1].ip_address is None
-    assert devices[TEST_SERIAL_2].ip_address == TEST_IP_ADDRESS
+    assert list(handler.network_info) == [TEST_SERIAL_2]
 
 
 @pytest.mark.anyio
 async def test_update_network_info_token_refresh_auth_error_raises(
     logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rejected refresh token still raises, as it needs a new login."""
@@ -261,26 +263,5 @@ async def test_update_network_info_token_refresh_auth_error_raises(
 
     with pytest.raises(CannotAuthenticate):
         await logged_in._network_handler.update_network_info(
-            [make_networking_device(TEST_SERIAL_1)]
+            {TEST_SERIAL_1: _base_device()}
         )
-
-
-@pytest.mark.anyio
-async def test_apply_network_info_leaves_unknown_devices(
-    logged_in: AmazonEchoApi,
-    make_networking_device: Callable[..., AmazonDevice],
-    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
-) -> None:
-    """Devices without cached network info keep empty fields."""
-    mock_json_response(NETWORK_INFO)
-    handler = logged_in._network_handler
-    await handler.update_network_info([make_networking_device(TEST_SERIAL_1)])
-    other = make_networking_device(TEST_SERIAL_2)
-
-    handler.apply_network_info({TEST_SERIAL_2: other})
-
-    assert (other.ip_address, other.mac_address, other.connection_type) == (
-        None,
-        None,
-        None,
-    )

@@ -3,8 +3,8 @@
 
 """Network info module for Amazon devices."""
 
-from dataclasses import dataclass
 from http import HTTPMethod
+from typing import Any
 
 from yarl import URL
 
@@ -19,20 +19,11 @@ from aioamazondevices.exceptions import (
     CannotRetrieveData,
 )
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
-from aioamazondevices.structures import AmazonDevice
+from aioamazondevices.structures import AmazonNetworkInfo
 from aioamazondevices.utils import _LOGGER
 
 # other devices (e.g. Fire TV, speaker groups) get a 403 from the endpoint
 NETWORK_INFO_CAPABILITY = "ALEXA_NETWORKING"
-
-
-@dataclass
-class AmazonNetworkInfo:
-    """Network info of a device."""
-
-    ip_address: str | None
-    mac_address: str | None
-    connection_type: str | None
 
 
 class AmazonNetworkHandler:
@@ -48,38 +39,52 @@ class AmazonNetworkHandler:
         self._http_wrapper = http_wrapper
         self._network_info: dict[str, AmazonNetworkInfo] = {}
 
-    async def update_network_info(self, devices: list[AmazonDevice]) -> None:
-        """Update network info of the online devices that support it."""
+    @property
+    def network_info(self) -> dict[str, AmazonNetworkInfo]:
+        """Return the last known network info, keyed by serial number."""
+        return self._network_info
+
+    async def update_network_info(
+        self, base_devices: dict[str, dict[str, Any]]
+    ) -> None:
+        """Update network info of the online devices that support it.
+
+        The devices are given as their `api/devices-v2/device` data, keyed by
+        serial number, so the info is known before the devices are built.
+        """
         # an offline device cannot report it, so it keeps its cached values
-        supported = [
-            device
-            for device in devices
-            if device.online and NETWORK_INFO_CAPABILITY in device.capabilities
-        ]
+        supported = {
+            serial_number: base_device
+            for serial_number, base_device in base_devices.items()
+            if base_device.get("online", True)
+            and NETWORK_INFO_CAPABILITY in (base_device.get("capabilities") or [])
+        }
         if not supported:
             return
 
+        # CannotAuthenticate is not caught, as a rejected refresh token needs a
+        # new login; other failures only skip the optional network info
         try:
             refresh_successful, _ = await self._http_wrapper.refresh_data(
                 REFRESH_ACCESS_TOKEN
             )
         except (CannotConnect, CannotRetrieveData, ValueError):
-            # network info is optional, so a failure must not abort the refresh;
-            # CannotAuthenticate still propagates, as it needs a new login
             _LOGGER.warning("Access token refresh failed, network info not updated")
             return
         if not refresh_successful:
             _LOGGER.warning("Access token refresh failed")
         access_token = self._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN]
 
-        for device in supported:
+        for serial_number, base_device in supported.items():
             url = URL.joinpath(
                 self._session_state_data.alexa_website_url,
                 URI_NETWORK_INFO.format(
-                    device_type=device.device_type,
-                    serial_number=device.serial_number,
+                    device_type=base_device["deviceType"],
+                    serial_number=serial_number,
                 ),
             )
+            # unlike the token refresh, a 403 here is per device (e.g. not
+            # supported), so CannotAuthenticate is caught like other failures
             try:
                 _, resp = await self._http_wrapper.session_request(
                     method=HTTPMethod.GET,
@@ -93,28 +98,22 @@ class AmazonNetworkHandler:
                 resp_json = await self._http_wrapper.response_to_json(
                     resp, "network info"
                 )
-            # a 403 here is per device (e.g. unsupported or offline), not a
-            # session failure, which the device list request already surfaces
             except (CannotAuthenticate, CannotConnect, CannotRetrieveData, ValueError):
                 _LOGGER.warning(
                     "Failed to refresh network info for device %s, used cached values.",
-                    device.account_name,
+                    base_device.get("accountName"),
                 )
                 continue
 
             interfaces = resp_json.get("interfaces") or [{}]
             interface = interfaces[0]
-            addresses = interface.get("addresses") or [{}]
-            self._network_info[device.serial_number] = AmazonNetworkInfo(
-                ip_address=addresses[0].get("ip"),
+            self._network_info[serial_number] = AmazonNetworkInfo(
+                # some devices (e.g. Echo Show) report addresses with a prefix
+                ip_addresses=[
+                    address["ip"].partition("/")[0]
+                    for address in interface.get("addresses") or []
+                    if address.get("ip")
+                ],
                 mac_address=interface.get("macAddress"),
                 connection_type=interface.get("type"),
             )
-
-    def apply_network_info(self, devices: dict[str, AmazonDevice]) -> None:
-        """Set the cached network info on the devices."""
-        for serial_number, info in self._network_info.items():
-            if device := devices.get(serial_number):
-                device.ip_address = info.ip_address
-                device.mac_address = info.mac_address
-                device.connection_type = info.connection_type

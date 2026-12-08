@@ -19,7 +19,8 @@ from aioamazondevices.const.devices import (
 from aioamazondevices.const.http import ARRAY_WRAPPER
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.implementation.device import AmazonDeviceHandler
-from aioamazondevices.structures import AmazonDeviceFeature
+from aioamazondevices.implementation.network import NETWORK_INFO_CAPABILITY
+from aioamazondevices.structures import AmazonDeviceFeature, AmazonNetworkInfo
 
 from .const import TEST_CUSTOMER_ID, TEST_SERIAL_1, TEST_SERIAL_2, TEST_SERIAL_GROUP
 
@@ -167,6 +168,52 @@ async def test_graphql_drives_the_device_list(
     assert device.primary_display_category == "ALEXA_VOICE_ENABLED"
     assert device.media_player_supported
     assert device.voice_control_supported
+
+
+@pytest.mark.anyio
+async def test_devices_are_built_with_network_info(
+    logged_in: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Network info is fetched before the devices are built, only where supported."""
+    handler = logged_in._device_handler
+    _patch_sources(
+        monkeypatch,
+        handler,
+        devices_endpoints={
+            TEST_SERIAL_1: _endpoint(TEST_SERIAL_1),
+            TEST_SERIAL_2: _endpoint(TEST_SERIAL_2),
+        },
+        base_devices={
+            TEST_SERIAL_1: _base_device(
+                TEST_SERIAL_1,
+                capabilities=["MICROPHONE", NETWORK_INFO_CAPABILITY],
+            ),
+            TEST_SERIAL_2: _base_device(TEST_SERIAL_2),
+        },
+    )
+    session_request = mock_json_response(
+        {
+            "interfaces": [
+                {
+                    "addresses": [{"ip": "192.0.2.10"}],
+                    "macAddress": "00:11:22:33:44:55",
+                    "type": "WIFI",
+                }
+            ]
+        }
+    )
+
+    await handler.update_devices()
+
+    session_request.assert_awaited_once()
+    assert handler.devices[TEST_SERIAL_1].network_info == AmazonNetworkInfo(
+        ip_addresses=["192.0.2.10"],
+        mac_address="00:11:22:33:44:55",
+        connection_type="WIFI",
+    )
+    assert handler.devices[TEST_SERIAL_2].network_info is None
 
 
 @pytest.mark.anyio
