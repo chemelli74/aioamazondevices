@@ -252,6 +252,7 @@ async def main() -> None:
     media_states: dict[str, AmazonMediaState] = {}
     notifications: dict[str, dict[str, AmazonSchedule]] = {}
     timers: dict[str, list[AmazonTimer]] = {}
+    timers_received = False
 
     async def media_state_event_handler(
         media_state: dict[str, AmazonMediaState],
@@ -271,6 +272,8 @@ async def main() -> None:
         timers_map: dict[str, list[AmazonTimer]],
     ) -> None:
         """Handle pushed timer list changed events."""
+        nonlocal timers_received
+        timers_received = True
         timers.clear()
         timers.update(timers_map)
         print_timers(timers)
@@ -368,7 +371,8 @@ async def main() -> None:
             device_notifications = notifications.get(device.serial_number, {})
             print(f"   Device notifications: {len(device_notifications)}")
             device_timers = timers.get(device.serial_number, [])
-            print(f"   Device timers: {len(device_timers)}")
+            timer_count = len(device_timers) if timers_received else "unavailable"
+            print(f"   Device timers: {timer_count}")
             print(f"   Device communications: {device_comm_settings}")
             print(f"   Device supported features: {format_features(device.features)}")
             print(

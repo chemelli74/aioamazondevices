@@ -526,3 +526,63 @@ async def test_get_timers_resume_keeps_id(
         2026, 12, 8, 10, 46, 5, 660000, tzinfo=UTC
     )
     assert two_min_after.remaining_duration is None
+
+
+@pytest.mark.anyio
+async def test_get_notifications_and_timers_single_fetch(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Both notifications and timers are parsed from one request."""
+    session_request = mock_json_response(
+        {
+            "notifications": [
+                _timer(HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    result = await api._notification_handler.get_notifications_and_timers()
+
+    assert result == (
+        {
+            TEST_SERIAL_1: {
+                "Timer": AmazonSchedule("Timer", "ON", "pasta", _at(28, 13)),
+                "Alarm": AmazonSchedule("Alarm", "ON", "wake up", _at(29, 7)),
+            },
+        },
+        {
+            TEST_SERIAL_1: [
+                AmazonTimer(
+                    id="running",
+                    status="ON",
+                    label="pasta",
+                    original_duration=3600,
+                    created_at=_at(28, 12),
+                    finishes_at=_at(28, 13),
+                    remaining_duration=None,
+                ),
+            ],
+        },
+    )
+    session_request.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_get_notifications_and_timers_failure_returns_none(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed request returns None, so both known states are kept."""
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    assert await api._notification_handler.get_notifications_and_timers() is None

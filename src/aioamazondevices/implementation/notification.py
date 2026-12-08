@@ -3,7 +3,7 @@
 
 """Notification module for Amazon devices."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http import HTTPMethod
 from typing import Any
 
@@ -21,7 +21,6 @@ from aioamazondevices.const.schedules import (
     NOTIFICATION_TIMER,
     NOTIFICATIONS_SUPPORTED,
     RECURRING_PATTERNS,
-    TIMER_STATUS_PAUSED,
     TIMER_STATUS_RUNNING,
     TIMER_STATUSES_ACTIVE,
     WEEKEND_EXCEPTIONS,
@@ -166,9 +165,6 @@ class AmazonNotificationHandler:
         self, schedules: list[dict[str, Any]]
     ) -> dict[str, list[AmazonTimer]]:
         """Return every running and paused timer, keyed by device serial."""
-        # Local timezone
-        tzinfo = datetime.now().astimezone().tzinfo
-
         timers: dict[str, list[AmazonTimer]] = {}
         for schedule in schedules:
             if schedule["type"] != NOTIFICATION_TIMER:
@@ -181,10 +177,12 @@ class AmazonNotificationHandler:
             finishes_at: datetime | None = None
             remaining_duration: int | None = None
             if status == TIMER_STATUS_RUNNING:
+                # astimezone() per timestamp, so the offset (incl. DST) is the
+                # one in effect at that instant, not today's.
                 finishes_at = datetime.fromtimestamp(
-                    schedule["triggerTime"] / 1000, tz=tzinfo
-                )
-            elif status == TIMER_STATUS_PAUSED:
+                    schedule["triggerTime"] / 1000, tz=UTC
+                ).astimezone()
+            else:  # the only other active status is PAUSED
                 remaining_duration = round(schedule["remainingTime"] / 1000)
 
             serial = schedule["deviceSerialNumber"]
@@ -197,8 +195,8 @@ class AmazonNotificationHandler:
                         schedule["originalDurationInMillis"] / 1000
                     ),
                     created_at=datetime.fromtimestamp(
-                        schedule["createdDate"] / 1000, tz=tzinfo
-                    ),
+                        schedule["createdDate"] / 1000, tz=UTC
+                    ).astimezone(),
                     finishes_at=finishes_at,
                     remaining_duration=remaining_duration,
                 )
