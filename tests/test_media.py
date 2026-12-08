@@ -493,8 +493,8 @@ async def test_set_device_volume_skips_unaddressable_cluster_member(
     # Amazon includes an Echo Sub in the cluster, but excludes it from devices.
     speaker_group.device_cluster_members = {
         TEST_SERIAL_1: None,
-        TEST_SERIAL_3: None,
         TEST_SERIAL_2: None,
+        TEST_SERIAL_3: None,
     }
     assert TEST_SERIAL_3 not in devices
 
@@ -504,7 +504,7 @@ async def test_set_device_volume_skips_unaddressable_cluster_member(
         call(devices[TEST_SERIAL_1], AmazonSequenceType.Volume, "35", None),
         call(devices[TEST_SERIAL_2], AmazonSequenceType.Volume, "35", None),
     ]
-    assert f"Skipping cluster member {TEST_SERIAL_3}" in debug_logs.text
+    assert f"Skipping cluster member {TEST_SERIAL_3}: device is not addressable" in debug_logs.text
 
 
 @pytest.mark.anyio
@@ -514,7 +514,11 @@ async def test_set_device_volume_skips_cluster_with_no_addressable_members(
     speaker_group: AmazonDevice,
 ) -> None:
     """A cluster with no addressable members sends no volume commands."""
+    devices = api._device_handler.devices
+     
     speaker_group.device_cluster_members = {TEST_SERIAL_3: None}
+    
+    assert TEST_SERIAL_3 not in devices
 
     await api.set_device_volume(speaker_group, 35)
 
