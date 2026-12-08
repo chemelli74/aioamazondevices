@@ -1,5 +1,38 @@
 # Changelog
 
+## v18.0.5 (2026-12-04)
+
+### Bug fixes
+
+- Update dependency anyio to v4.16.0 ([`d22e4f1`](https://github.com/chemelli74/aioamazondevices/commit/d22e4f1e280c52beac1d1e3a391dc9479ccbb97e))
+
+
+## v18.0.4 (2026-11-30)
+
+### Bug fixes
+
+- Only redact name where it is known to be sensitive ([`eeb2463`](https://github.com/chemelli74/aioamazondevices/commit/eeb246307b695bcef737c29c3b7a3182deba4220))
+
+
+## v18.0.3 (2026-11-30)
+
+### Bug fixes
+
+- Additional redaction fields ([`cda1b7f`](https://github.com/chemelli74/aioamazondevices/commit/cda1b7ff6ff25516b4aeb93f0bb5ffee4ab0c380))
+
+
+## v18.0.2 (2026-11-25)
+
+### Bug fixes
+
+- Log expected errors in push event handlers without traceback ([`80911a9`](https://github.com/chemelli74/aioamazondevices/commit/80911a9f1f1dd3f60e9449fa41684f5757d2978e))
+
+
+### Documentation
+
+- Forbid type: ignore and noqa suppressions in all code ([`e87a4b3`](https://github.com/chemelli74/aioamazondevices/commit/e87a4b3b1a08f380f0926d678af18ba63a99cc73))
+
+
 ## v18.0.1 (2026-11-23)
 
 ### Bug fixes
