@@ -631,7 +631,7 @@ class AmazonEchoApi:
             # cleared once fetching, so a push during the fetch queues another
             self._notification_sync_queued = False
         try:
-            await self._sync_push_locked()
+            await self._sync_notifications_and_timers_locked()
         finally:
             self._notification_lock.release()
 
@@ -1006,7 +1006,7 @@ class AmazonEchoApi:
             self._timers_resync_required = False
             await self._emit_timers_event(timers)
 
-    async def _sync_push_locked(self) -> None:
+    async def _sync_notifications_and_timers_locked(self) -> None:
         """Refresh notifications and timers from one fetch, _notification_lock held.
 
         A NotificationChange push does not say whether a timer, alarm or
