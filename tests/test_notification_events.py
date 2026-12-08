@@ -567,6 +567,19 @@ async def test_sync_timers_survives_failed_fetch(
 
 
 @pytest.mark.anyio
+async def test_sync_timers_without_subscribers(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync with no subscribers fetches but has nobody to emit to."""
+    get_timers = AsyncMock(return_value={SERIAL: [TIMER_ITEM]})
+    monkeypatch.setattr(api._notification_handler, "get_timers", get_timers)
+
+    await api.sync_timers()
+
+    get_timers.assert_awaited_once()
+
+
+@pytest.mark.anyio
 @pytest.mark.usefixtures("fast_debounce")
 async def test_push_event_refreshes_timers_for_timer_subscriber(
     timers_api: AmazonEchoApi,

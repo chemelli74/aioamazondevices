@@ -145,3 +145,35 @@ async def test_get_devices_data_retries_failed_notification_sync(
 
     assert get_notifications.await_args_list == expected
     assert not api._notification_resync_required
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("resync_required", "expected"),
+    [
+        pytest.param(False, [], id="no-retry"),
+        pytest.param(True, [call()], id="failed-fetch-retry"),
+    ],
+)
+async def test_get_devices_data_retries_failed_timer_sync(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    resync_required: bool,
+    expected: list[Any],
+) -> None:
+    """A timer sync that failed is retried by the next poll."""
+    get_timers = AsyncMock(return_value={})
+    api._timers_resync_required = resync_required
+    monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=True))
+    monkeypatch.setattr(api._notification_handler, "get_timers", get_timers)
+    monkeypatch.setattr(
+        api._communication_handler,
+        "get_communication_preferences",
+        AsyncMock(return_value={}),
+    )
+
+    await api.get_devices_data()
+
+    assert get_timers.await_args_list == expected
+    assert not api._timers_resync_required
