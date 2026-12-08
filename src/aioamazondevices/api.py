@@ -55,6 +55,7 @@ from .structures import (
     AmazonSaveDataConfig,
     AmazonSchedule,
     AmazonSequenceType,
+    AmazonTimer,
     AmazonVocalRecord,
     AmazonVolumeState,
 )
@@ -161,7 +162,8 @@ class AmazonEchoApi:
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
-        # keeps an older snapshot from reaching subscribers after a newer one
+        # keeps an older snapshot from reaching subscribers after a newer one,
+        # and serializes notification and timer syncs (same endpoint)
         self._notification_lock = asyncio.Lock()
         # the sync still inside its debounce window, and so still cancellable
         self._notification_debounce_task: asyncio.Task[None] | None = None
@@ -180,6 +182,7 @@ class AmazonEchoApi:
         self._sensor_resync_required: bool = False
         # retried by the next poll, as no push replays a missed change
         self._notification_resync_required: bool = False
+        self._timers_resync_required: bool = False
 
         # force initial refresh
         initial_time = datetime.now(UTC) - timedelta(days=2)
@@ -191,6 +194,7 @@ class AmazonEchoApi:
         self.on_todo_event = Signal[AmazonListEvent](self)
         self.on_dnd_event = Signal[dict[str, bool]](self)
         self.on_notification_event = Signal[dict[str, dict[str, AmazonSchedule]]](self)
+        self.on_timers_event = Signal[dict[str, list[AmazonTimer]]](self)
         self.on_sensor_event: Signal[()] = Signal(self)
 
     @property
@@ -352,6 +356,9 @@ class AmazonEchoApi:
         if self._notification_resync_required:
             await self.sync_notifications()
 
+        if self._timers_resync_required:
+            await self.sync_timers()
+
         # a full sync already fetched every sensor, so polling again straight
         # after only adds an API call that Amazon may rate limit
         if not sensors_synced:
@@ -473,6 +480,8 @@ class AmazonEchoApi:
             # them for subscribers
             if self.on_notification_event.frozen:
                 sync_calls.append(self.sync_notifications)
+            if self.on_timers_event.frozen:
+                sync_calls.append(self.sync_timers)
             for sync_call in sync_calls:
                 try:
                     await sync_call()
@@ -591,8 +600,8 @@ class AmazonEchoApi:
         await self._emit_media_state_event()
 
     async def _handle_notification_change_event(self) -> None:
-        if not self.on_notification_event.frozen:
-            _LOGGER.debug("No notification subscribers, skipping fetch")
+        if not self.on_notification_event.frozen and not self.on_timers_event.frozen:
+            _LOGGER.debug("No notification or timer subscribers, skipping fetch")
             return
         # Amazon sends a burst of these for a single timer/alarm/reminder change,
         # so collapse them into one call to the notifications endpoint.
@@ -622,7 +631,7 @@ class AmazonEchoApi:
             # cleared once fetching, so a push during the fetch queues another
             self._notification_sync_queued = False
         try:
-            await self._sync_notifications_locked()
+            await self._sync_push_locked()
         finally:
             self._notification_lock.release()
 
@@ -892,6 +901,12 @@ class AmazonEchoApi:
             _LOGGER.debug("Emitting notification event to subscribers")
             await self.on_notification_event.send(notifications)
 
+    async def _emit_timers_event(self, timers: dict[str, list[AmazonTimer]]) -> None:
+        """Emit timers event to subscribers."""
+        if self.on_timers_event.frozen:
+            _LOGGER.debug("Emitting timers event to subscribers")
+            await self.on_timers_event.send(timers)
+
     async def _emit_todo_event(self, list_event: AmazonListEvent) -> None:
         """Emit todo event to subscribers."""
         if self.on_todo_event.frozen:
@@ -971,6 +986,53 @@ class AmazonEchoApi:
 
         self._notification_resync_required = False
         await self._emit_notification_event(notifications)
+
+    async def sync_timers(self) -> None:
+        """Sync timer list state.
+
+        This will be called at startup to sync the running and paused timers
+        of all devices and can be called later to refresh them.
+        Must not be awaited from an on_timers_event subscriber,
+        as the lock is held while subscribers run.
+        """
+        async with self._notification_lock:
+            # set first, so a raised fetch error is retried too
+            self._timers_resync_required = True
+            timers = await self._notification_handler.get_timers()
+            if timers is None:
+                _LOGGER.debug("Timer fetch returned None, skipping update")
+                return
+
+            self._timers_resync_required = False
+            await self._emit_timers_event(timers)
+
+    async def _sync_push_locked(self) -> None:
+        """Refresh notifications and timers from one fetch, _notification_lock held.
+
+        A NotificationChange push does not say whether a timer, alarm or
+        reminder changed, and both are read from the same endpoint, so one
+        request feeds both events.
+        """
+        want_notifications = self.on_notification_event.frozen
+        want_timers = self.on_timers_event.frozen
+        # set first, so a raised fetch error is retried too
+        if want_notifications:
+            self._notification_resync_required = True
+        if want_timers:
+            self._timers_resync_required = True
+
+        result = await self._notification_handler.get_notifications_and_timers()
+        if result is None:
+            _LOGGER.debug("Notification fetch returned None, skipping update")
+            return
+        notifications, timers = result
+
+        if want_notifications:
+            self._notification_resync_required = False
+            await self._emit_notification_event(notifications)
+        if want_timers:
+            self._timers_resync_required = False
+            await self._emit_timers_event(timers)
 
     async def sync_dnd_state(self) -> None:
         """Sync Do Not Disturb state for all devices."""

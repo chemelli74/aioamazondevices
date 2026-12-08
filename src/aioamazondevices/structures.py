@@ -58,6 +58,27 @@ class AmazonSchedule:
 
 
 @dataclass
+class AmazonTimer:
+    """Amazon timer class.
+
+    Unlike AmazonSchedule, which keeps only the next occurrence per type,
+    every active and paused timer of a device is surfaced, so consumers can
+    show the full list (e.g. Home Assistant's timer list).
+    """
+
+    id: str
+    status: str  # ON (running), PAUSED
+    label: str | None
+    # original duration in seconds
+    original_duration: int
+    created_at: datetime
+    # when the timer fires; set while running, None while paused
+    finishes_at: datetime | None
+    # remaining seconds; set while paused, None while running
+    remaining_duration: int | None
+
+
+@dataclass
 class AmazonDeviceFeature:
     """Amazon device feature class."""
 

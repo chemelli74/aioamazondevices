@@ -3,6 +3,7 @@
 
 """Tests for the Alexa notifications handler."""
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
 from http import HTTPMethod
@@ -17,9 +18,9 @@ from aioamazondevices.const.devices import DEVICE_TYPES_TO_IGNORE
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NOTIFICATIONS
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.implementation import notification
-from aioamazondevices.structures import AmazonSchedule
+from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 
-from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
+from .const import FIXTURES_DIR, TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 
 # A Wednesday, so weekday and weekend rules land on different days.
 NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
@@ -74,21 +75,30 @@ def _schedule(
     }
 
 
-def _timer(
-    offset_ms: int,
-    label: str,
-    *,
-    status: str = "ON",
-    device_type: str = TEST_DEVICE_TYPE,
-) -> dict[str, Any]:
-    """Build a timer that fires offset_ms after NOW."""
-    return _schedule(
-        "Timer",
-        label=label,
-        status=status,
-        device_type=device_type,
-        triggerTime=NOW_MS + offset_ms,
-    )
+def _timer(offset_ms: int, label: str, **fields: object) -> dict[str, Any]:
+    """Build a timer that fires offset_ms after NOW.
+
+    Extra keyword arguments are raw payload keys that override the defaults,
+    e.g. status, deviceType, deviceSerialNumber, id, originalDurationInMillis,
+    createdDate and remainingTime.
+    """
+    timer = _schedule("Timer", label=label)
+    timer |= {
+        "id": "timer-1",
+        "triggerTime": NOW_MS + offset_ms,
+        "originalDurationInMillis": HOUR_MS,
+        "createdDate": NOW_MS,
+        "remainingTime": 0,
+        **fields,
+    }
+    return timer
+
+
+def _load_notifications(name: str) -> dict[str, Any]:
+    """Load a captured notifications response from tests/fixtures/notifications."""
+    path = FIXTURES_DIR / "notifications" / name
+    data: dict[str, Any] = json.loads(path.read_text())
+    return data
 
 
 @pytest.mark.anyio
@@ -316,7 +326,7 @@ async def test_get_notifications_keeps_next_of_each_type(
                 _timer(
                     HOUR_MS // 2,
                     label="ignored device",
-                    device_type=DEVICE_TYPES_TO_IGNORE[0],
+                    deviceType=DEVICE_TYPES_TO_IGNORE[0],
                 ),
                 _schedule(
                     "MusicAlarm",
@@ -341,3 +351,178 @@ async def test_get_notifications_keeps_next_of_each_type(
             "Reminder": AmazonSchedule("Reminder", "ON", "", _at(28, 13)),
         },
     }
+
+
+@pytest.mark.anyio
+async def test_get_timers_returns_running_and_paused(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Every running and paused timer is surfaced, ordered oldest first.
+
+    Fired (OFF) timers and ignored device types are dropped, and timers are
+    grouped by device serial.
+    """
+    mock_json_response(
+        {
+            "notifications": [
+                _timer(HOUR_MS, label="pasta", id="running"),
+                _timer(
+                    0,
+                    label="candle",
+                    status="PAUSED",
+                    id="paused",
+                    originalDurationInMillis=2 * HOUR_MS,
+                    createdDate=NOW_MS - HOUR_MS,
+                    remainingTime=HOUR_MS // 2,
+                ),
+                _timer(-HOUR_MS, label="done", status="OFF", id="off"),
+                _timer(
+                    HOUR_MS,
+                    label="ignored",
+                    id="ignored",
+                    deviceType=DEVICE_TYPES_TO_IGNORE[0],
+                ),
+                _timer(
+                    2 * HOUR_MS,
+                    label="tea",
+                    deviceSerialNumber=TEST_SERIAL_2,
+                    id="other-device",
+                    originalDurationInMillis=2 * HOUR_MS,
+                ),
+            ]
+        }
+    )
+
+    timers = await api._notification_handler.get_timers()
+
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="paused",
+                status="PAUSED",
+                label="candle",
+                original_duration=2 * 3600,
+                created_at=_at(28, 11),
+                finishes_at=None,
+                remaining_duration=1800,
+            ),
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 13),
+                remaining_duration=None,
+            ),
+        ],
+        TEST_SERIAL_2: [
+            AmazonTimer(
+                id="other-device",
+                status="ON",
+                label="tea",
+                original_duration=2 * 3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_get_timers_without_active_timers_is_empty(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A device with only fired timers produces no entry."""
+    mock_json_response(
+        {"notifications": [_timer(-HOUR_MS, label="done", status="OFF")]}
+    )
+
+    assert await api._notification_handler.get_timers() == {}
+
+
+@pytest.mark.anyio
+async def test_get_timers_request_failure_returns_none(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed request returns None, so the known timers are kept."""
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    assert await api._notification_handler.get_timers() is None
+
+
+# ids as they appear in the captured fixtures below
+_RUNNING_ID = "A1B2C3-1234-898de1c2-5805-3b9b-851c-c178b1083889"
+_TWO_MIN_ID = "A1B2C3-1234-951a21d4-7eaa-3651-8b07-f35a41faed09"
+
+
+@pytest.mark.anyio
+async def test_get_timers_from_captured_response(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Parse a trimmed real response with running and paused timers.
+
+    A running 5-minute and a paused 2-minute timer on one device, with a
+    fired timer and an alarm that are both dropped.
+    """
+    mock_json_response(_load_notifications("timers_paused.json"))
+
+    timers = await api._notification_handler.get_timers()
+
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id=_RUNNING_ID,
+                status="ON",
+                label=None,
+                original_duration=300,
+                created_at=datetime(2026, 12, 8, 10, 43, 5, 70000, tzinfo=UTC),
+                finishes_at=datetime(2026, 12, 8, 10, 48, 5, 60000, tzinfo=UTC),
+                remaining_duration=None,
+            ),
+            AmazonTimer(
+                id=_TWO_MIN_ID,
+                status="PAUSED",
+                label=None,
+                original_duration=120,
+                created_at=datetime(2026, 12, 8, 10, 43, 57, 979000, tzinfo=UTC),
+                finishes_at=None,
+                remaining_duration=93,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_get_timers_resume_keeps_id(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Resuming a paused timer keeps its id and flips it back to running.
+
+    Captured before (paused) and after (resumed) the resume on a real device.
+    """
+    mock_json_response(_load_notifications("timers_paused.json"))
+    before = await api._notification_handler.get_timers()
+
+    mock_json_response(_load_notifications("timers_resumed.json"))
+    after = await api._notification_handler.get_timers()
+
+    assert before is not None
+    assert after is not None
+    two_min_before = before[TEST_SERIAL_1][1]
+    assert two_min_before.id == _TWO_MIN_ID
+    assert two_min_before.status == "PAUSED"
+    assert two_min_before.finishes_at is None
+
+    two_min_after = next(t for t in after[TEST_SERIAL_1] if t.id == _TWO_MIN_ID)
+    assert two_min_after.status == "ON"
+    assert two_min_after.finishes_at == datetime(
+        2026, 12, 8, 10, 46, 5, 660000, tzinfo=UTC
+    )
+    assert two_min_after.remaining_duration is None
