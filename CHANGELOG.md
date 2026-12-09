@@ -1,5 +1,19 @@
 # Changelog
 
+## v18.1.0 (2026-12-08)
+
+### Features
+
+- Add devices count to noonlinedeviceserror ([`087f081`](https://github.com/chemelli74/aioamazondevices/commit/087f081af25304e3bd5fb692d83066a09a375d4e))
+
+
+## v18.0.5 (2026-12-04)
+
+### Bug fixes
+
+- Update dependency anyio to v4.16.0 ([`d22e4f1`](https://github.com/chemelli74/aioamazondevices/commit/d22e4f1e280c52beac1d1e3a391dc9479ccbb97e))
+
+
 ## v18.0.4 (2026-11-30)
 
 ### Bug fixes

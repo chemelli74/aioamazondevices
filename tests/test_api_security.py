@@ -232,8 +232,10 @@ async def test_failed_replace_preserves_settings(
 async def test_missing_default_has_safe_error(api: AmazonEchoApi) -> None:
     """Missing default device does not expose a serial through KeyError."""
     api._default_device_serial = MARKER
-    with pytest.raises(NoOnlineDevicesError, match="No default device available"):
+    with pytest.raises(NoOnlineDevicesError) as exc_info:
         await api.get_default_device()
+    assert exc_info.value.devices_count == len(api._device_handler.devices)
+    assert MARKER not in str(exc_info.value)
 
 
 @pytest.mark.anyio

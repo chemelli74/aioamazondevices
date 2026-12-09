@@ -350,7 +350,7 @@ class AmazonEchoApi:
         """Return default device."""
         device = self._device_handler.devices.get(self._default_device_serial)
         if device is None:
-            raise NoOnlineDevicesError("No default device available")
+            raise NoOnlineDevicesError(len(self._device_handler.devices))
         return device
 
     async def set_default_device(self, device: AmazonDevice) -> None:
@@ -382,7 +382,7 @@ class AmazonEchoApi:
             device for device in self._device_handler.devices.values() if device.online
         ]
         if not online_devices:
-            raise NoOnlineDevicesError("No online devices found")
+            raise NoOnlineDevicesError(len(self._device_handler.devices))
 
         # accounts without a voice device (e.g. thermostat only) still need one
         device = next(

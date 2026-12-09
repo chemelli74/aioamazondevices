@@ -3,7 +3,7 @@
 
 """aioamazondevices library."""
 
-__version__ = "18.0.4+chlinde.beta3"
+__version__ = "18.1.0"
 
 
 from .api import AmazonEchoApi
