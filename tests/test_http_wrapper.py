@@ -446,3 +446,110 @@ async def test_clear_cookies(api: AmazonEchoApi, client_session: ClientSession) 
 
     assert len(client_session.cookie_jar) == 0
     assert wrapper._csrf_cookie is None
+
+
+@pytest.mark.anyio
+async def test_qs05c_http_errors_are_debug_only(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Repeated transport failures still reach callers without warning spam."""
+    marker = "synthetic-private-http-error"
+    request = AsyncMock(side_effect=TimeoutError(marker))
+    monkeypatch.setattr(api._http_wrapper, "_request_with_retries", request)
+    attempts = 3
+    for _ in range(attempts):
+        with pytest.raises(
+            CannotConnect, match="Amazon HTTP connection error"
+        ) as caught:
+            await api._http_wrapper.session_request(
+                HTTPMethod.GET, URL("http://127.0.0.1:1/")
+            )
+        assert marker not in str(caught.value)
+        assert caught.value.__context__ is None
+    assert request.await_count == attempts
+    records = [
+        record
+        for record in debug_logs.records
+        if record.getMessage() == "Amazon HTTP connection error"
+    ]
+    assert [record.levelname for record in records] == ["DEBUG"] * attempts
+    assert marker not in debug_logs.text
+    assert all(record.exc_info is None for record in records)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (REFRESH_ACCESS_TOKEN, {REFRESH_ACCESS_TOKEN: TEST_ACCESS_TOKEN}, True),
+            id="valid",
+        ),
+        pytest.param((REFRESH_ACCESS_TOKEN, {}, False), id="missing"),
+        pytest.param(
+            (REFRESH_ACCESS_TOKEN, {REFRESH_ACCESS_TOKEN: ""}, False), id="empty"
+        ),
+        pytest.param(
+            (REFRESH_ACCESS_TOKEN, {REFRESH_ACCESS_TOKEN: "  "}, False), id="blank"
+        ),
+        pytest.param(
+            (REFRESH_ACCESS_TOKEN, {REFRESH_ACCESS_TOKEN: 123}, False), id="number"
+        ),
+        pytest.param(
+            (
+                REFRESH_ACCESS_TOKEN,
+                {REFRESH_ACCESS_TOKEN: {"marker": "synthetic-private-response"}},
+                False,
+            ),
+            id="object",
+        ),
+        pytest.param((REFRESH_AUTH_COOKIES, {"cookies": {}}, True), id="cookies-only"),
+    ],
+)
+async def test_qs05d_token_refresh_logging(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[..., AsyncMock],
+    debug_logs: pytest.LogCaptureFixture,
+    case: tuple[str, dict[str, Any], bool],
+) -> None:
+    """Log only access token refresh events; retain old data on malformed replies."""
+    data_type, response, accepted = case
+    previous = "synthetic-previous-access-value"
+    api._session_state_data.login_stored_data = {
+        "refresh_token": TEST_REFRESH_TOKEN,
+        REFRESH_ACCESS_TOKEN: previous,
+    }
+    request = mock_json_response(response)
+    debug_logs.clear()
+    result = await api._http_wrapper.refresh_data(data_type)
+    assert result == (accepted, response if accepted else {})
+    request.assert_awaited_once()
+    access_requested = data_type == REFRESH_ACCESS_TOKEN
+    access_accepted = access_requested and accepted
+    assert api._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN] == (
+        TEST_ACCESS_TOKEN if access_accepted else previous
+    )
+    assert api._session_state_data.login_stored_data["refresh_token"] == (
+        TEST_REFRESH_TOKEN
+    )
+    events = [
+        (record.levelname, record.getMessage())
+        for record in debug_logs.records
+        if record.getMessage().startswith("Amazon access token refresh ")
+    ]
+    expected: list[tuple[str, str]] = []
+    if access_requested:
+        expected.append(("DEBUG", "Amazon access token refresh requested"))
+    if access_accepted:
+        expected.append(("DEBUG", "Amazon access token refresh response accepted"))
+    assert events == expected
+    for marker in (
+        previous,
+        TEST_ACCESS_TOKEN,
+        TEST_REFRESH_TOKEN,
+        "synthetic-private-response",
+    ):
+        assert marker not in debug_logs.text
+    assert all(record.exc_info is None for record in debug_logs.records)

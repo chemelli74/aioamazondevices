@@ -187,6 +187,7 @@ class AmazonHTTP2Client:
         self._reconnect_attempt: int = 0
         # whether the stream has been opened since processing started
         self._has_connected: bool = False
+        self._outage_logged = False
 
     async def start_processing(self) -> asyncio.Task[None]:
         """Start background processing. Returns the task to the caller."""
@@ -230,6 +231,7 @@ class AmazonHTTP2Client:
         """
         self._reconnect_attempt = 0
         self._has_connected = False
+        self._outage_logged = False
         immediate_restart = False
         while not self._stop_event.is_set():
             # exponential backoff with a max of 10 minutes between reconnect attempts
@@ -301,18 +303,21 @@ class AmazonHTTP2Client:
                         "HTTP2 Connection lost, reconnecting in %s seconds", delay
                     )
                     continue
-                _LOGGER.warning(
+                _LOGGER.debug(
                     "HTTP2 connection error, reconnecting in %s seconds", delay
                 )
+                self._log_reconnect_failure()
 
             reconnect = not shutting_down
 
         except* httpx.HTTPError:
-            _LOGGER.warning("HTTP2 error detected, reconnecting in %s seconds", delay)
+            _LOGGER.debug("HTTP2 error detected, reconnecting in %s seconds", delay)
+            self._log_reconnect_failure()
             reconnect = True
 
         except* Exception:  # noqa: BLE001
-            _LOGGER.warning("HTTP2 failure, reconnecting in %s seconds", delay)
+            _LOGGER.debug("HTTP2 failure, reconnecting in %s seconds", delay)
+            self._log_reconnect_failure()
             reconnect = True
 
         if reauth:
@@ -322,6 +327,18 @@ class AmazonHTTP2Client:
         if reconnect:
             return _TaskAction.RECONNECT
         return _TaskAction.RECONNECT_IMMEDIATE
+
+    def _log_reconnect_failure(self) -> None:
+        """Report an unexpected push outage once until the stream reopens."""
+        if not self._outage_logged:
+            self._outage_logged = True
+            _LOGGER.warning("Amazon HTTP2 push unavailable; reconnecting")
+
+    def _log_reconnect_recovery(self) -> None:
+        """Report recovery only after a previously logged outage."""
+        if self._outage_logged:
+            self._outage_logged = False
+            _LOGGER.info("Amazon HTTP2 push connection restored")
 
     def is_informative(self, conn_exc: BaseException, root: BaseException) -> bool:
         """Whether exception is worth surfacing at warning level.
@@ -497,6 +514,7 @@ class AmazonHTTP2Client:
 
             # Stream confirmed open — allow the ping loop to start firing.
             self._connected_event.set()
+            self._log_reconnect_recovery()
 
             try:
                 signal = (
@@ -515,7 +533,7 @@ class AmazonHTTP2Client:
                             break
                         await self._handle_part(part)
             except BufferError:
-                _LOGGER.error("Buffer exceeded maximum size, forcing reconnect")
+                _LOGGER.debug("Buffer exceeded maximum size, forcing reconnect")
                 raise CannotRetrieveData("Buffer exceeded maximum size") from None
             finally:
                 _LOGGER.debug("AVS Directives stream closed")

@@ -1296,3 +1296,59 @@ async def test_avs_request_ignores_client_default_auth(
     await client._ping()
     (request,) = avs_server.requests
     assert request.headers["Authorization"] == f"Bearer {TEST_ACCESS_TOKEN}"
+
+
+@pytest.mark.anyio
+async def test_qs05c_http2_outage_transitions(
+    client: AmazonHTTP2Client,
+    avs_directives: AsyncMock,
+    avs_server: AvsServer,
+    debug_logs: pytest.LogCaptureFixture,
+) -> None:
+    """Report one outage, a confirmed recovery and a subsequent new outage."""
+    marker = "synthetic-private-push-error"
+    unavailable = "Amazon HTTP2 push unavailable; reconnecting"
+    restored = "Amazon HTTP2 push connection restored"
+
+    def transitions() -> list[tuple[str, str]]:
+        return [
+            (record.levelname, record.getMessage())
+            for record in debug_logs.records
+            if record.getMessage() in (unavailable, restored)
+        ]
+
+    # The first valid stream is not a recovery from a known outage.
+    await client._stream_and_process()
+    assert transitions() == []
+    for error in (
+        httpx.ConnectError(marker),
+        httpx.ConnectError(marker),
+        httpx.DecodingError(marker),
+        ValueError(marker),
+    ):
+        avs_directives.side_effect = error
+        assert await client._run_tasks(5) == _TaskAction.RECONNECT
+    assert transitions() == [("WARNING", unavailable)]
+
+    # A rejected stream must not be mistaken for recovery.
+    avs_server.directives = httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE)
+    with pytest.raises(CannotRetrieveData):
+        await client._stream_and_process()
+    assert transitions() == [("WARNING", unavailable)]
+
+    avs_server.directives = httpx.Response(
+        HTTPStatus.OK, headers={"content-type": MULTIPART}
+    )
+    await client._stream_and_process()
+    await client._stream_and_process()
+    assert transitions() == [("WARNING", unavailable), ("INFO", restored)]
+
+    avs_directives.side_effect = httpx.ConnectError(marker)
+    assert await client._run_tasks(5) == _TaskAction.RECONNECT
+    assert transitions() == [
+        ("WARNING", unavailable),
+        ("INFO", restored),
+        ("WARNING", unavailable),
+    ]
+    assert marker not in debug_logs.text
+    assert all(record.exc_info is None for record in debug_logs.records)

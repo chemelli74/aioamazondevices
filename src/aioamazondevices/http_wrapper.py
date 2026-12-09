@@ -315,6 +315,9 @@ class AmazonHttpWrapper:
             "domain": self._session_state_data.retail_site_url.host,
         }
 
+        if data_type == REFRESH_ACCESS_TOKEN:
+            _LOGGER.debug("Amazon access token refresh requested")
+
         _, raw_resp = await self.session_request(
             method=HTTPMethod.POST,
             url=URL.joinpath(self._session_state_data.global_amazon_api_url, URI_TOKEN),
@@ -330,10 +333,13 @@ class AmazonHttpWrapper:
 
         json_response = await self.response_to_json(raw_resp, data_type)
 
-        if data_type == REFRESH_ACCESS_TOKEN and (
-            new_token := json_response.get(REFRESH_ACCESS_TOKEN)
+        if (
+            data_type == REFRESH_ACCESS_TOKEN
+            and isinstance(new_token := json_response.get(REFRESH_ACCESS_TOKEN), str)
+            and new_token.strip()
         ):
             self._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN] = new_token
+            _LOGGER.debug("Amazon access token refresh response accepted")
             return True, json_response
 
         if data_type == REFRESH_AUTH_COOKIES:
@@ -499,7 +505,7 @@ class AmazonHttpWrapper:
             if response.status not in _RETRY_STATUSES:
                 return response, redirected
             response.release()
-            _LOGGER.info("Sleeping before retrying Amazon API call")
+            _LOGGER.debug("Sleeping before retrying Amazon API call")
             await asyncio.sleep(delay)
         return await self._request_with_redirects(
             method,
@@ -604,7 +610,7 @@ class AmazonHttpWrapper:
                 response.release()
                 raise
         except (TimeoutError, ClientError, TypeError, ValueError):
-            _LOGGER.warning("Amazon HTTP connection error")
+            _LOGGER.debug("Amazon HTTP connection error")
         else:
             _LOGGER.debug("Amazon HTTP response status: %s", response.status)
             await self._save_diagnostics(response)
