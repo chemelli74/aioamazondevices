@@ -1,6 +1,6 @@
 [project]
 name = "aioamazondevices"
-version = "18.0.4+chlinde.beta2"
+version = "18.0.4+chlinde.beta3"
 requires-python = ">=3.13"
 description = "Python library to control Amazon devices"
 authors = [
