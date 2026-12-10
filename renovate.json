@@ -49,6 +49,14 @@
       "depNameTemplate": "alexa-ios-app",
       "datasourceTemplate": "custom.alexa-ios-app",
       "versioningTemplate": "loose"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["src/aioamazondevices/const/http.py"],
+      "matchStrings": ["AMAZON_CLIENT_OS = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "ios",
+      "datasourceTemplate": "endoflife-date",
+      "versioningTemplate": "loose"
     }
   ],
   "packageRules": [
@@ -75,6 +83,11 @@
       "matchPackageNames": ["uv"],
       "matchUpdateTypes": ["major"],
       "automerge": true
+    },
+    {
+      "description": "The iOS version reported by the emulated Alexa app goes straight to the latest release",
+      "matchDepNames": ["ios"],
+      "separateMajorMinor": false
     },
     {
       "matchManagers": ["github-actions"],
