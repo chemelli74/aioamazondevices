@@ -6,6 +6,14 @@
   "branchConcurrentLimit": 0,
   "rangeStrategy": "update-lockfile",
   "labels": ["renovate", "core-patch-release"],
+  "customDatasources": {
+    "alexa-ios-app": {
+      "defaultRegistryUrlTemplate": "https://itunes.apple.com/lookup?bundleId=com.amazon.echo",
+      "transformTemplates": [
+        "{\"releases\": [{\"version\": results[0].version, \"releaseTimestamp\": results[0].currentVersionReleaseDate}], \"homepage\": results[0].trackViewUrl}"
+      ]
+    }
+  },
   "customManagers": [
     {
       "customType": "regex",
@@ -33,6 +41,14 @@
         "\\s-\\s(?<depName>[A-Za-z0-9][A-Za-z0-9._-]*)==(?<currentValue>[^\\s#]+)"
       ],
       "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["src/aioamazondevices/const/http.py"],
+      "matchStrings": ["AMAZON_APP_VERSION = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "alexa-ios-app",
+      "datasourceTemplate": "custom.alexa-ios-app",
+      "versioningTemplate": "loose"
     }
   ],
   "packageRules": [
