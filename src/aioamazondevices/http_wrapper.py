@@ -24,7 +24,6 @@ from yarl import URL
 from . import __version__
 from .const.http import (
     AMAZON_APP_BUNDLE_ID,
-    AMAZON_APP_ID,
     AMAZON_APP_NAME,
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
@@ -211,7 +210,7 @@ class AmazonHttpWrapper:
         map_md_str = orjson.dumps(map_md_dict).decode("utf-8")
         map_md = base64.b64encode(map_md_str.encode()).decode().rstrip("=")
 
-        return {"amzn-app-id": AMAZON_APP_ID, "frc": frc, "map-md": map_md}
+        return {"frc": frc, "map-md": map_md}
 
     async def _ignore_ap_signin_error(self, response: ClientResponse) -> bool:
         """Return true if error is due to signin endpoint."""

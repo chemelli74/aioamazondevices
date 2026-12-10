@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.1.1 (2026-12-10)
+
+### Bug fixes
+
+- Use the real alexa app name and add library_app_name for registration ([`6872429`](https://github.com/chemelli74/aioamazondevices/commit/6872429abf012d3b77db9c93ca8ca2b1f84ca97a))
+
+
 ## v18.1.0 (2026-12-08)
 
 ### Features
