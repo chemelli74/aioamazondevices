@@ -202,7 +202,8 @@ class AmazonHttpWrapper:
                 "software_version": "1",
             },
             "app_identifier": {
-                "app_version": AMAZON_APP_VERSION,
+                # The app drops the last part here: 2.2.798175.0 -> 2.2.798175
+                "app_version": AMAZON_APP_VERSION.rsplit(".", 1)[0],
                 "bundle_id": AMAZON_APP_BUNDLE_ID,
             },
         }
