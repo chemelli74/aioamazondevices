@@ -3,6 +3,8 @@
 
 """HTTP constants for Amazon devices."""
 
+LIBRARY_APP_NAME = "AioAmazonDevices"
+
 HTTP_ERROR_199 = 199
 HTTP_ERROR_299 = 299
 
@@ -14,7 +16,7 @@ ARRAY_WRAPPER = "generatedArrayWrapper"
 # Amazon APP info
 AMAZON_APP_BUNDLE_ID = "com.amazon.echo"
 AMAZON_APP_ID = "MAPiOSLib/6.0/ToHideRetailLink"
-AMAZON_APP_NAME = "AioAmazonDevices"
+AMAZON_APP_NAME = "Amazon Alexa"
 AMAZON_APP_VERSION = "2.2.798175.0"
 AMAZON_DEVICE_TYPE = "A2IVLV5VM2W81"
 AMAZON_CLIENT_OS = "27.2.1"
