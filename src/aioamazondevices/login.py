@@ -16,12 +16,12 @@ from yarl import URL
 
 from .capabilities import DEVICE_CAPABILITIES
 from .const.http import (
-    AMAZON_APP_NAME,
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
     AMAZON_DEVICE_TYPE,
     DEFAULT_SITE,
     FE_SITE,
+    LIBRARY_APP_NAME,
     REFRESH_ACCESS_TOKEN,
     REFRESH_AUTH_COOKIES,
     URI_CAPABILITIES,
@@ -183,12 +183,12 @@ class AmazonLogin:
                 "app_version": AMAZON_APP_VERSION,
                 "device_type": AMAZON_DEVICE_TYPE,
                 "device_name": (
-                    f"%FIRST_NAME%\u0027s%DUPE_STRATEGY_1ST%{AMAZON_APP_NAME}"
+                    f"%FIRST_NAME%\u0027s%DUPE_STRATEGY_1ST%{LIBRARY_APP_NAME}"
                 ),
                 "os_version": AMAZON_CLIENT_OS,
                 "device_serial": self._serial,
                 "device_model": "iPhone",
-                "app_name": AMAZON_APP_NAME,
+                "app_name": LIBRARY_APP_NAME,
                 "software_version": "1",
             },
             "auth_data": {
