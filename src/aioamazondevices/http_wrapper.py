@@ -28,7 +28,6 @@ from .const.http import (
     AMAZON_APP_NAME,
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
-    AMAZON_DEVICE_SOFTWARE_VERSION,
     AMAZON_MAP_SDK_VERSION,
     ARRAY_WRAPPER,
     CSRF_COOKIE,
@@ -201,7 +200,7 @@ class AmazonHttpWrapper:
         map_md_dict = {
             "device_user_dictionary": [],
             "device_registration_data": {
-                "software_version": AMAZON_DEVICE_SOFTWARE_VERSION,
+                "software_version": "1",
             },
             "app_identifier": {
                 "app_version": AMAZON_APP_VERSION,
