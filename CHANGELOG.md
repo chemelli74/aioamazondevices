@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.2.0 (2026-12-10)
+
+### Features
+
+- Add ip address, mac address and connection type to devices ([`07c7b3d`](https://github.com/chemelli74/aioamazondevices/commit/07c7b3df65b668a96df4e62c8478b493f50f393f))
+
+
 ## v18.1.2 (2026-12-10)
 
 ### Bug fixes
