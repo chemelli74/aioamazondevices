@@ -18,6 +18,7 @@ from aioamazondevices.implementation.communication import AlexaCommunicationsHan
 from aioamazondevices.implementation.device import AmazonDeviceHandler
 from aioamazondevices.implementation.feature import AmazonFeatureHandler
 from aioamazondevices.implementation.media import AmazonMediaHandler
+from aioamazondevices.implementation.network import AmazonNetworkHandler
 from aioamazondevices.implementation.sensor import AmazonSensorHandler
 from aioamazondevices.implementation.todo import AmazonToDoHandler
 
@@ -100,9 +101,15 @@ class AmazonEchoApi:
             session_state_data=self._session_state_data,
         )
 
+        self._network_handler = AmazonNetworkHandler(
+            http_wrapper=self._http_wrapper,
+            session_state_data=self._session_state_data,
+        )
+
         self._device_handler = AmazonDeviceHandler(
             http_wrapper=self._http_wrapper,
             session_state_data=self._session_state_data,
+            network_handler=self._network_handler,
         )
 
         self._sensor_handler = AmazonSensorHandler(
