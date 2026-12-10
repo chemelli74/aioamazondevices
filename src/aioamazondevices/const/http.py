@@ -3,6 +3,8 @@
 
 """HTTP constants for Amazon devices."""
 
+LIBRARY_APP_NAME = "AioAmazonDevices"
+
 HTTP_ERROR_199 = 199
 HTTP_ERROR_299 = 299
 
@@ -13,12 +15,11 @@ ARRAY_WRAPPER = "generatedArrayWrapper"
 
 # Amazon APP info
 AMAZON_APP_BUNDLE_ID = "com.amazon.echo"
-AMAZON_APP_ID = "MAPiOSLib/6.0/ToHideRetailLink"
-AMAZON_APP_NAME = "AioAmazonDevices"
-AMAZON_APP_VERSION = "2.2.663733.0"
-AMAZON_DEVICE_SOFTWARE_VERSION = "35602678"
+AMAZON_APP_NAME = "Amazon Alexa"
+AMAZON_APP_VERSION = "2.2.798175.0"
 AMAZON_DEVICE_TYPE = "A2IVLV5VM2W81"
-AMAZON_CLIENT_OS = "18.5"
+AMAZON_CLIENT_OS = "27.2.1"
+AMAZON_MAP_SDK_VERSION = "6.20.0"  # from Alexa iOS 2.2.798175.0 traffic
 
 DEFAULT_SITE = "https://www.amazon.com"
 FE_SITE = "https://www.amazon.co.jp"
@@ -30,7 +31,7 @@ DEFAULT_HEADERS = {
 CSRF_A2Z = "anti-csrftoken-a2z"
 CSRF_COOKIE = "csrf"
 REQUEST_AGENT = {
-    "Amazon": f"AmazonWebView/AmazonAlexa/{AMAZON_APP_VERSION}/iOS/{AMAZON_CLIENT_OS}/iPhone",  # noqa: E501
+    "Amazon": f"AmazonWebView/{AMAZON_APP_NAME}/{AMAZON_APP_VERSION}/iOS/{AMAZON_CLIENT_OS}/iPhone",  # noqa: E501
     "Browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 Edg/152.0.0.0",  # noqa: E501
 }
 

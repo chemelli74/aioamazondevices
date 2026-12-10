@@ -24,11 +24,10 @@ from yarl import URL
 from . import __version__
 from .const.http import (
     AMAZON_APP_BUNDLE_ID,
-    AMAZON_APP_ID,
     AMAZON_APP_NAME,
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
-    AMAZON_DEVICE_SOFTWARE_VERSION,
+    AMAZON_MAP_SDK_VERSION,
     ARRAY_WRAPPER,
     CSRF_COOKIE,
     DEFAULT_HEADERS,
@@ -200,17 +199,18 @@ class AmazonHttpWrapper:
         map_md_dict = {
             "device_user_dictionary": [],
             "device_registration_data": {
-                "software_version": AMAZON_DEVICE_SOFTWARE_VERSION,
+                "software_version": "1",
             },
             "app_identifier": {
-                "app_version": AMAZON_APP_VERSION,
+                # The app drops the last part here: 2.2.798175.0 -> 2.2.798175
+                "app_version": AMAZON_APP_VERSION.rsplit(".", 1)[0],
                 "bundle_id": AMAZON_APP_BUNDLE_ID,
             },
         }
         map_md_str = orjson.dumps(map_md_dict).decode("utf-8")
         map_md = base64.b64encode(map_md_str.encode()).decode().rstrip("=")
 
-        return {"amzn-app-id": AMAZON_APP_ID, "frc": frc, "map-md": map_md}
+        return {"frc": frc, "map-md": map_md}
 
     async def _ignore_ap_signin_error(self, response: ClientResponse) -> bool:
         """Return true if error is due to signin endpoint."""
@@ -250,7 +250,7 @@ class AmazonHttpWrapper:
         data = {
             "app_name": AMAZON_APP_NAME,
             "app_version": AMAZON_APP_VERSION,
-            "di.sdk.version": "6.12.4",
+            "di.sdk.version": AMAZON_MAP_SDK_VERSION,
             "source_token": self._session_state_data.login_stored_data["refresh_token"],
             "package_name": AMAZON_APP_BUNDLE_ID,
             "di.hw.version": "iPhone",
@@ -259,8 +259,8 @@ class AmazonHttpWrapper:
             "source_token_type": "refresh_token",
             "di.os.name": "iOS",
             "di.os.version": AMAZON_CLIENT_OS,
-            "current_version": "6.12.4",
-            "previous_version": "6.12.4",
+            "current_version": AMAZON_MAP_SDK_VERSION,
+            "previous_version": AMAZON_MAP_SDK_VERSION,
             "domain": self._session_state_data.retail_site_url.host,
         }
 
