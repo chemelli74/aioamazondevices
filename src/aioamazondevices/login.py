@@ -19,7 +19,6 @@ from .const.http import (
     AMAZON_APP_NAME,
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
-    AMAZON_DEVICE_SOFTWARE_VERSION,
     AMAZON_DEVICE_TYPE,
     DEFAULT_SITE,
     FE_SITE,
@@ -190,7 +189,7 @@ class AmazonLogin:
                 "device_serial": self._serial,
                 "device_model": "iPhone",
                 "app_name": AMAZON_APP_NAME,
-                "software_version": AMAZON_DEVICE_SOFTWARE_VERSION,
+                "software_version": "1",
             },
             "auth_data": {
                 "use_global_authentication": "true",
