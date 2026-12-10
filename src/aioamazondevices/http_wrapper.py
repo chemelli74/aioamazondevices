@@ -29,6 +29,7 @@ from .const.http import (
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
     AMAZON_DEVICE_SOFTWARE_VERSION,
+    AMAZON_MAP_SDK_VERSION,
     ARRAY_WRAPPER,
     CSRF_COOKIE,
     DEFAULT_HEADERS,
@@ -250,7 +251,7 @@ class AmazonHttpWrapper:
         data = {
             "app_name": AMAZON_APP_NAME,
             "app_version": AMAZON_APP_VERSION,
-            "di.sdk.version": "6.12.4",
+            "di.sdk.version": AMAZON_MAP_SDK_VERSION,
             "source_token": self._session_state_data.login_stored_data["refresh_token"],
             "package_name": AMAZON_APP_BUNDLE_ID,
             "di.hw.version": "iPhone",
@@ -259,8 +260,8 @@ class AmazonHttpWrapper:
             "source_token_type": "refresh_token",
             "di.os.name": "iOS",
             "di.os.version": AMAZON_CLIENT_OS,
-            "current_version": "6.12.4",
-            "previous_version": "6.12.4",
+            "current_version": AMAZON_MAP_SDK_VERSION,
+            "previous_version": AMAZON_MAP_SDK_VERSION,
             "domain": self._session_state_data.retail_site_url.host,
         }
 
