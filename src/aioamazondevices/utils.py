@@ -13,7 +13,7 @@ from email.policy import default
 from pathlib import Path
 from typing import Any
 
-import orjson
+import meteorjson
 
 from aioamazondevices.const.http import ARRAY_WRAPPER
 from aioamazondevices.exceptions import CannotRetrieveData
@@ -88,8 +88,8 @@ def http2_extract_json_from_part(part: bytes) -> dict[str, Any] | None:
         _validate_content_type(msg.get_content_type())
         # The part is application/json, so its decoded content is bytes.
         body = msg.get_content()
-        parsed = _validate_json_object(string_recursive_parse(orjson.loads(body)))
-    except (TypeError, ValueError, orjson.JSONDecodeError):
+        parsed = _validate_json_object(string_recursive_parse(meteorjson.loads(body)))
+    except (TypeError, ValueError, meteorjson.JSONDecodeError):
         _LOGGER.warning(
             "Failed to parse multipart section: %s",
             part.decode("utf-8", errors="replace"),
@@ -319,8 +319,8 @@ def string_recursive_parse(
 
     if isinstance(obj, str) and obj.startswith(("{", "[")):
         try:
-            return string_recursive_parse(orjson.loads(obj), _depth + 1)
-        except orjson.JSONDecodeError:
+            return string_recursive_parse(meteorjson.loads(obj), _depth + 1)
+        except meteorjson.JSONDecodeError:
             return obj
 
     return obj

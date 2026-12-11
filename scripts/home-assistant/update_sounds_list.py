@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-import orjson
+import meteorjson
 
 # URL of the JSON file: https://alexa.amazon.it/api/behaviors/entities?skillId=amzn1.ask.1p.sound
 # need authentication in order to be downloaded
@@ -25,7 +25,7 @@ _PROCESSED_DATA_TYPE = dict[str, str]
 async def get_data() -> _LOADED_DATA_TYPE:
     """Get data from URL."""
     file = Path.open(Path(local_json_filename), mode="r", encoding="utf-8")
-    data = cast("_LOADED_DATA_TYPE", orjson.loads(file.read()))
+    data = cast("_LOADED_DATA_TYPE", meteorjson.loads(file.read()))
     file.close()
     return data
 
@@ -47,9 +47,9 @@ async def process_data(
 
 async def save_data_python(data: _PROCESSED_DATA_TYPE) -> None:
     """Save data to sounds.py."""
-    data_json = orjson.dumps(
+    data_json = meteorjson.dumps(
         data,
-        option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
+        option=meteorjson.OPT_INDENT_2 | meteorjson.OPT_SORT_KEYS,
     ).decode("utf-8")
     today = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
     with Path.open(
@@ -62,9 +62,9 @@ async def save_data_python(data: _PROCESSED_DATA_TYPE) -> None:
 
 async def save_data_strings(data: _PROCESSED_DATA_TYPE) -> None:
     """Save data to sounds_string.json."""
-    data_json = orjson.dumps(
+    data_json = meteorjson.dumps(
         {"selector": {"sound": {"options": data}}},
-        option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
+        option=meteorjson.OPT_INDENT_2 | meteorjson.OPT_SORT_KEYS,
     ).decode("utf-8")
     with Path.open(
         Path(destination_strings_filename), mode="w", encoding="utf-8"
