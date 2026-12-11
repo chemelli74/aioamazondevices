@@ -75,6 +75,13 @@ The script accept command line arguments or a library_test.json config file:
 }
 ```
 
+## HTTP logging
+
+The HTTP wrapper logs request methods, response status codes and static diagnostic
+messages rather than raw URLs, headers, cookies or payloads. This does not
+sanitize exception objects or the optional raw-response diagnostic callback.
+Review all logs and diagnostic files before sharing them.
+
 ## Known Issues & Limitations
 
 See [wiki](https://github.com/chemelli74/aioamazondevices/wiki/Known-Issues-and-Limitations)
