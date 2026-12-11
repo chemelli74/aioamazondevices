@@ -21,6 +21,7 @@ from aioamazondevices.structures import AmazonDevice
 
 _LOGGER = logging.getLogger(__package__)
 _MAX_JSON_PARSE_DEPTH = 10
+_MAX_SCRUB_DEPTH = 32
 _PACKAGE_DIR = Path(__file__).parent
 
 TO_REDACT = {
@@ -35,21 +36,44 @@ TO_REDACT = {
     "appActionToken",
     "Authorization",
     "authorization_code",
+    "bearer_token",
     "city",
+    "client_secret",
     "code_verifier",
+    "cookie",
     "cookies",
     "county",
     "csrf",
+    "csrf_token",
     "device_private_key",
+    "device_secret",
     "deviceAccountId",
+    "device_serial_number",
     "deviceAddress",
+    "encrypted_password",
+    "endpoint_id",
+    "entity_id",
     "given_name",
+    "id_token",
+    "identity_token",
+    "login_password",
+    "mac_dms",
     "metadata1",
+    "mfa_code",
+    "openid.oa2.authorization_code",
+    "openid.oa2.code_challenge",
+    "otp",
     "otpCode",
     "password",
     "postalCode",
+    "proxy-authorization",
     "refresh_token",
     "secureSessionToken",
+    "serial_number",
+    "session_id",
+    "session_token",
+    "set-cookie",
+    "signature",
     "source_token",
     "state",
     "store_authentication_cookie",
@@ -59,10 +83,15 @@ TO_REDACT = {
     "user_id",
     "username",
     "website_cookies",
+    "x-adp-signature",
+    "x-adp-token",
+    "x-amz-access-token",
+    "x-amzn-authorization",
 }
 
 # Partially shown so log lines of different accounts can be told apart
 TO_OBFUSCATE = {
+    "account_customer_id",
     "customerId",
     "destinationUserId",
     "deviceOwnerCustomerId",
@@ -142,44 +171,75 @@ def obfuscate_email(email: str) -> str:
         return f"{obf_user}@{obf_domain}.{domain_ext}"
 
 
+def _normalize_field_name(value: str) -> str:
+    """Normalize common case and separator variants of a field name."""
+    return re.sub(r"[-_.]", "", value).casefold()
+
+
+_OBFUSCATED_FIELD_NAMES = frozenset(map(_normalize_field_name, TO_OBFUSCATE))
+
+
 def scrub_fields(
     obj: Any,  # noqa: ANN401
     field_names: Collection[str] = TO_REDACT,
     replacement: str = "[REDACTED]",
 ) -> Any:  # noqa: ANN401
-    """Return a deep-copied version of *obj* with redacted keys."""
+    """Return a recursively redacted copy of structured data.
+
+    Keys are matched regardless of case and common separators. A depth limit
+    prevents unbounded recursion. Free-form strings and unknown keys are not
+    sanitized; never treat this helper as a guarantee that a payload is log-safe.
+    """
+    normalized_fields = frozenset(map(_normalize_field_name, field_names))
+    return _scrub_fields(obj, normalized_fields, replacement, 0)
+
+
+def _scrub_fields(
+    obj: Any,  # noqa: ANN401
+    field_names: frozenset[str],
+    replacement: str,
+    depth: int,
+) -> Any:  # noqa: ANN401
+    if depth >= _MAX_SCRUB_DEPTH:
+        return replacement
+
+    next_depth = depth + 1
     if isinstance(obj, dict):
         result: dict[Any, Any] = {}
         for k, v in obj.items():
-            # Keep empty values, obfuscate or redact sensitive keys
+            key = _normalize_field_name(k) if isinstance(k, str) else None
             if v is None:
                 result[k] = None
-            elif k == "email":
+            elif key == "email":
                 result[k] = obfuscate_email(v) if isinstance(v, str) else replacement
-            elif k in TO_OBFUSCATE:
+            elif key in _OBFUSCATED_FIELD_NAMES:
                 result[k] = (
                     obfuscate_customer_id(v) if isinstance(v, str) else replacement
                 )
-            elif k in field_names:
+            elif key in field_names:
                 result[k] = replacement
-            elif k == "customer_info":
-                # the account holder's real name; elsewhere "name" is an identifier
-                result[k] = scrub_fields(v, set(field_names) | {"name"}, replacement)
+            elif key == "customerinfo":
+                result[k] = _scrub_fields(
+                    v, field_names | {"name"}, replacement, next_depth
+                )
             else:
-                # Otherwise keep walking
-                result[k] = scrub_fields(v, field_names, replacement)
+                result[k] = _scrub_fields(v, field_names, replacement, next_depth)
         return result
 
     if isinstance(obj, list):
-        return [scrub_fields(item, field_names, replacement) for item in obj]
+        return [
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        ]
 
     if isinstance(obj, tuple):
-        return tuple(scrub_fields(item, field_names, replacement) for item in obj)
+        return tuple(
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        )
 
-    if isinstance(obj, set):
-        # Note: a set cannot contain mutable/unhashable items like dicts,
-        # so we assume its members are hashable after scrubbing.
-        return {scrub_fields(item, field_names, replacement) for item in obj}
+    if isinstance(obj, (set, frozenset)):
+        return type(obj)(
+            _scrub_fields(item, field_names, replacement, next_depth) for item in obj
+        )
 
     return obj
 
