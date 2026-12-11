@@ -14,9 +14,13 @@ MARKETPLACE_DOMAINS = frozenset(
         "amazon.ca",
         "amazon.co.jp",
         "amazon.co.uk",
+        "amazon.co.za",
         "amazon.com",
         "amazon.com.au",
+        "amazon.com.be",
         "amazon.com.br",
+        "amazon.com.mx",
+        "amazon.com.tr",
         "amazon.de",
         "amazon.es",
         "amazon.fr",
@@ -58,4 +62,3 @@ def validate_https_url(
         raise CannotConnect("Untrusted Amazon URL")
 
     return url
-
