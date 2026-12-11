@@ -75,6 +75,15 @@ The script accept command line arguments or a library_test.json config file:
 }
 ```
 
+## Login origins
+
+A stored or configured Amazon login site must be a supported retail HTTPS origin
+(without credentials, path, query or fragment, and using the default HTTPS port).
+Invalid sites raise `CannotConnect` instead of being used to derive Alexa and
+retail destinations. The supported marketplaces are Australia, Brazil, Canada,
+France, Germany, India, Italy, Japan, Spain, the United Kingdom and the United
+States.
+
 ## Known Issues & Limitations
 
 See [wiki](https://github.com/chemelli74/aioamazondevices/wiki/Known-Issues-and-Limitations)
