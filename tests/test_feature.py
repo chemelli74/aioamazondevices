@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
@@ -29,7 +29,7 @@ type JsonBody = dict[str, Any] | list[dict[str, Any]]
 def _fixture(name: str) -> list[dict[str, Any]]:
     """Load a captured setEndpointFeatures response."""
     path = FIXTURES_DIR / "set_feature" / f"{name}.json"
-    return cast("list[dict[str, Any]]", orjson.loads(path.read_text()))
+    return cast("list[dict[str, Any]]", meteorjson.loads(path.read_text()))
 
 
 def _result(result: dict[str, Any] | list[Any] | None) -> list[dict[str, Any]]:
