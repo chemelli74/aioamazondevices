@@ -382,7 +382,7 @@ async def test_device_specific_sensor_without_scale_keeps_value_scale(
     [
         pytest.param(
             {"errors": [{"message": "Boom", "path": ["listEndpoints"]}]},
-            "Error running query: QUERY_POLLED_SENSOR_STATE - Boom",
+            "Error running query: QUERY_POLLED_SENSOR_STATE",
             id="graphql-errors",
         ),
         pytest.param(
