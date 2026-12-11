@@ -169,6 +169,20 @@ class AmazonMediaState:
 
 
 @dataclass
+class AmazonMediaSession:
+    """Amazon media session class.
+
+    A media session tracked by its ``taskSessionId``. ``device_serials`` holds
+    every device the session plays on, including the serials of cluster members
+    and the group (cluster) serial itself.
+    """
+
+    session_id: str
+    device_serials: list[str]
+    media_state: AmazonMediaState
+
+
+@dataclass
 class AmazonVolumeState:
     """Amazon volume state."""
 

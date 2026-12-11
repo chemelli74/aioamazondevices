@@ -21,9 +21,11 @@ from aioamazondevices.const.http import (
     URI_MUSIC_PROVIDERS,
 )
 from aioamazondevices.exceptions import InvalidInputError
+from aioamazondevices.implementation.media import AmazonMediaHandler
 from aioamazondevices.structures import (
     AmazonDevice,
     AmazonMediaControls,
+    AmazonMediaSession,
     AmazonMediaState,
     AmazonMusicProvider,
     AmazonSequenceType,
@@ -36,6 +38,7 @@ from .const import (
     TEST_SERIAL_2,
     TEST_SERIAL_3,
     TEST_SERIAL_GROUP,
+    TEST_SESSION_1,
 )
 
 EMPTY_MEDIA_STATE = AmazonMediaState(
@@ -220,28 +223,24 @@ async def test_update_cached_speaker_group_volume(
 
 
 @pytest.mark.anyio
-async def test_get_media_states_maps_sessions_by_serial(
+async def test_fetch_media_sessions_returns_session_list(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     make_device: Callable[..., AmazonDevice],
 ) -> None:
-    """Each endpoint in a session is mapped to that session by its serial."""
+    """The raw media session list is returned and the request is well formed."""
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
-    group_session = {
-        "endpointList": [
-            {"id": {"deviceSerialNumber": TEST_SERIAL_1}},
-            {"id": {"deviceSerialNumber": TEST_SERIAL_2}},
-        ],
+    session_payload = {
+        "taskSessionId": TEST_SESSION_1,
+        "endpointList": [{"id": {"deviceSerialNumber": TEST_SERIAL_1}}],
         "nowPlayingData": {"playerState": "PLAYING"},
     }
-    session_request = mock_json_response(
-        {"mediaSessionList": [group_session, {"endpointList": None}]}
-    )
+    session_request = mock_json_response({"mediaSessionList": [session_payload]})
     handler = api._media_handler
 
-    sessions = await handler._get_media_states(media_device)
+    sessions = await handler._fetch_media_sessions(media_device)
 
-    assert sessions == {TEST_SERIAL_1: group_session, TEST_SERIAL_2: group_session}
+    assert sessions == [session_payload]
     session_request.assert_awaited_once_with(
         method=HTTPMethod.GET,
         url=URL.joinpath(
@@ -263,17 +262,112 @@ async def test_get_media_states_maps_sessions_by_serial(
         pytest.param({"mediaSessionList": None}, id="null"),
     ],
 )
-async def test_get_media_states_without_sessions(
+async def test_fetch_media_sessions_without_sessions(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     make_device: Callable[..., AmazonDevice],
     response: dict[str, Any],
 ) -> None:
-    """A missing or null session list returns no sessions."""
+    """A missing or null session list returns an empty list."""
     mock_json_response(response)
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
 
-    assert await api._media_handler._get_media_states(media_device) == {}
+    assert await api._media_handler._fetch_media_sessions(media_device) == []
+
+
+def test_build_session_maps_members_and_group() -> None:
+    """A session's serials cover every endpoint plus cluster members, deduped."""
+    session = AmazonMediaHandler._build_session(
+        {
+            "taskSessionId": TEST_SESSION_1,
+            "endpointList": [
+                {"id": {"deviceSerialNumber": TEST_SERIAL_1}},
+                {"id": {}},  # endpoint without a serial is ignored
+                {"id": {"deviceSerialNumber": TEST_SERIAL_1}},  # duplicate is deduped
+                {
+                    "id": {"deviceSerialNumber": TEST_SERIAL_GROUP},
+                    "memberList": [
+                        {"deviceSerialNumber": TEST_SERIAL_1},
+                        {"deviceSerialNumber": TEST_SERIAL_2},
+                    ],
+                },
+            ],
+            "nowPlayingData": {"playerState": "PLAYING"},
+        }
+    )
+
+    assert session is not None
+    assert session.session_id == TEST_SESSION_1
+    assert session.device_serials == [TEST_SERIAL_1, TEST_SERIAL_GROUP, TEST_SERIAL_2]
+    assert session.media_state.player_state == "PLAYING"
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        pytest.param({"endpointList": []}, id="missing-id"),
+        pytest.param({"taskSessionId": ""}, id="empty-id"),
+    ],
+)
+def test_build_session_without_id_returns_none(session: dict[str, Any]) -> None:
+    """A session without a task session id is dropped."""
+    assert AmazonMediaHandler._build_session(session) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "states_in_order",
+    [
+        pytest.param(["PLAYING", "PAUSED"], id="playing-first"),
+        pytest.param(["PAUSED", "PLAYING"], id="paused-first"),
+    ],
+)
+async def test_resolve_media_states_prefers_playing(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    states_in_order: list[str],
+) -> None:
+    """A PLAYING session wins over a paused one for a device in both."""
+    handler = api._media_handler
+    handler._media_sessions = {
+        f"session-{index}": AmazonMediaSession(
+            session_id=f"session-{index}",
+            device_serials=[TEST_SERIAL_1],
+            media_state=AmazonMediaHandler._parse_now_playing({"playerState": state}),
+        )
+        for index, state in enumerate(states_in_order)
+    }
+
+    handler._resolve_media_states(
+        {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+    )
+
+    media_states = await handler.media_states
+    assert media_states[TEST_SERIAL_1].player_state == "PLAYING"
+
+
+@pytest.mark.anyio
+async def test_resolve_media_states_ignores_unknown_serials(
+    api: AmazonEchoApi, make_device: Callable[..., AmazonDevice]
+) -> None:
+    """A session serial that is not a known device is left out of the states."""
+    handler = api._media_handler
+    handler._media_sessions = {
+        TEST_SESSION_1: AmazonMediaSession(
+            session_id=TEST_SESSION_1,
+            device_serials=[TEST_SERIAL_1, TEST_SERIAL_2],
+            media_state=AmazonMediaHandler._parse_now_playing(
+                {"playerState": "PLAYING"}
+            ),
+        )
+    }
+
+    handler._resolve_media_states(
+        {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+    )
+
+    media_states = await handler.media_states
+    assert list(media_states) == [TEST_SERIAL_1]
 
 
 @pytest.mark.anyio
@@ -295,7 +389,7 @@ async def test_sync_media_state_parses_now_playing(
             "previous": "DISABLED",
             "playPause": "ENABLED",
             "seekForward": "ENABLED",
-            "seekBack": "HIDDEN",
+            "seekBackward": "ENABLED",
             "shuffle": "ENABLED",
             "repeat": "DISABLED",
         },
@@ -305,11 +399,14 @@ async def test_sync_media_state_parses_now_playing(
             "providerLogo": {"url": "https://example.com/logo.png"},
         },
     }
-    get_media_states = AsyncMock(
-        return_value={TEST_SERIAL_1: {"nowPlayingData": now_playing}}
-    )
+    session_payload = {
+        "taskSessionId": TEST_SESSION_1,
+        "endpointList": [{"id": {"deviceSerialNumber": TEST_SERIAL_1}}],
+        "nowPlayingData": now_playing,
+    }
+    fetch_media_sessions = AsyncMock(return_value=[session_payload])
     handler = api._media_handler
-    monkeypatch.setattr(handler, "_get_media_states", get_media_states)
+    monkeypatch.setattr(handler, "_fetch_media_sessions", fetch_media_sessions)
 
     await handler.sync_media_state(
         {
@@ -319,7 +416,7 @@ async def test_sync_media_state_parses_now_playing(
         }
     )
 
-    get_media_states.assert_awaited_once_with(media_device)
+    fetch_media_sessions.assert_awaited_once_with(media_device)
     media_states = await handler.media_states
     assert list(media_states) == [TEST_SERIAL_1, TEST_SERIAL_2]
     assert all(
@@ -337,7 +434,7 @@ async def test_sync_media_state_parses_now_playing(
         previous_enabled=False,
         pause_enabled=True,
         seek_forward_enabled=True,
-        seek_back_enabled=False,
+        seek_back_enabled=True,
         shuffle_enabled=True,
         repeat_enabled=False,
         media_length=245,
@@ -358,34 +455,40 @@ async def test_sync_media_state_without_media_devices_skips_request(
     monkeypatch: pytest.MonkeyPatch,
     make_device: Callable[..., AmazonDevice],
 ) -> None:
-    """With no media player devices the states are cleared without a request."""
-    get_media_states = AsyncMock()
+    """With no media player devices the sessions and states are cleared."""
+    fetch_media_sessions = AsyncMock()
     handler = api._media_handler
-    monkeypatch.setattr(handler, "_get_media_states", get_media_states)
+    monkeypatch.setattr(handler, "_fetch_media_sessions", fetch_media_sessions)
     handler._media_states = {TEST_SERIAL_1: EMPTY_MEDIA_STATE}
 
     await handler.sync_media_state({TEST_SERIAL_1: make_device(TEST_SERIAL_1)})
 
-    get_media_states.assert_not_awaited()
+    fetch_media_sessions.assert_not_awaited()
     assert await handler.media_states == {}
+    assert handler.media_sessions == {}
 
 
 @pytest.mark.anyio
-async def test_sync_media_state_without_sessions_clears_states(
+async def test_sync_media_state_without_sessions_sets_idle_states(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
     make_device: Callable[..., AmazonDevice],
 ) -> None:
-    """When no media sessions are returned the states are cleared."""
+    """When no sessions are returned each media device gets an idle state."""
     handler = api._media_handler
-    monkeypatch.setattr(handler, "_get_media_states", AsyncMock(return_value={}))
-    handler._media_states = {TEST_SERIAL_1: EMPTY_MEDIA_STATE}
+    monkeypatch.setattr(handler, "_fetch_media_sessions", AsyncMock(return_value=[]))
 
     await handler.sync_media_state(
         {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
     )
 
-    assert await handler.media_states == {}
+    media_states = await handler.media_states
+    assert list(media_states) == [TEST_SERIAL_1]
+    assert (
+        dataclasses.replace(media_states[TEST_SERIAL_1], media_position_updated_at=None)
+        == EMPTY_MEDIA_STATE
+    )
+    assert handler.media_sessions == {}
 
 
 @pytest.mark.anyio
