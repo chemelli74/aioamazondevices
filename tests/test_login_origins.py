@@ -8,6 +8,7 @@ from yarl import URL
 
 from aioamazondevices.exceptions import CannotConnect
 from aioamazondevices.http_wrapper import AmazonSessionStateData
+from aioamazondevices.security import RETAIL_HOSTS, validate_https_url
 
 from .const import TEST_EMAIL, TEST_PASSWORD
 
@@ -59,18 +60,29 @@ def test_trusted_login_origin(site: str, domain: str) -> None:
 )
 def test_untrusted_login_origin(site: str) -> None:
     """Reject invalid configuration before deriving network destinations."""
-    with pytest.raises(CannotConnect, match="^Untrusted Amazon URL$"):
+    with pytest.raises(CannotConnect, match=r"^Untrusted Amazon URL$"):
         AmazonSessionStateData(site, TEST_EMAIL, TEST_PASSWORD)
 
 
 def test_invalid_region_change_keeps_current_state() -> None:
     """An invalid region change must not overwrite existing state."""
-    state = AmazonSessionStateData(
-        "https://www.amazon.com", TEST_EMAIL, TEST_PASSWORD
-    )
+    state = AmazonSessionStateData("https://www.amazon.com", TEST_EMAIL, TEST_PASSWORD)
 
-    with pytest.raises(CannotConnect, match="^Untrusted Amazon URL$"):
+    with pytest.raises(CannotConnect, match=r"^Untrusted Amazon URL$"):
         state.country_specific_data("https://example.invalid")
 
     assert state.domain == "com"
     assert state.retail_site_url == URL("https://www.amazon.com")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="none"),
+        pytest.param(123, id="integer"),
+    ],
+)
+def test_invalid_login_origin_type(value: object) -> None:
+    """Reject values that are not strings or URLs."""
+    with pytest.raises(CannotConnect, match=r"^Untrusted Amazon URL$"):
+        validate_https_url(value, allowed_hosts=RETAIL_HOSTS)
