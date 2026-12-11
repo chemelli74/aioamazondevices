@@ -77,11 +77,13 @@ The script accept command line arguments or a library_test.json config file:
 
 ## Sensitive diagnostic data
 
-The `scrub_fields` utility recognizes sensitive keys independent of case and
-common separators and limits recursive traversal of nested data. It preserves
-unrelated values and the existing partial masking of account identifiers. This
-is not a general-purpose sanitizer: free-form strings and unknown fields may
-still contain private information. Do not share unsanitized logs or payloads.
+The `scrub_fields` utility matches existing sensitive field names regardless of
+case and common separators and limits recursive traversal of nested data.
+Device serial numbers, endpoint IDs and entity IDs remain available for log
+correlation. Existing account identifier masking is preserved. This helper is
+not a general-purpose sanitizer: URL query strings, free-form strings and
+unknown fields may still contain private information. Do not share unsanitized
+logs or payloads.
 
 ## Known Issues & Limitations
 

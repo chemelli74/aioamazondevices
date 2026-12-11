@@ -36,44 +36,21 @@ TO_REDACT = {
     "appActionToken",
     "Authorization",
     "authorization_code",
-    "bearer_token",
     "city",
-    "client_secret",
     "code_verifier",
-    "cookie",
     "cookies",
     "county",
     "csrf",
-    "csrf_token",
     "device_private_key",
-    "device_secret",
     "deviceAccountId",
-    "device_serial_number",
     "deviceAddress",
-    "encrypted_password",
-    "endpoint_id",
-    "entity_id",
     "given_name",
-    "id_token",
-    "identity_token",
-    "login_password",
-    "mac_dms",
     "metadata1",
-    "mfa_code",
-    "openid.oa2.authorization_code",
-    "openid.oa2.code_challenge",
-    "otp",
     "otpCode",
     "password",
     "postalCode",
-    "proxy-authorization",
     "refresh_token",
     "secureSessionToken",
-    "serial_number",
-    "session_id",
-    "session_token",
-    "set-cookie",
-    "signature",
     "source_token",
     "state",
     "store_authentication_cookie",
@@ -83,15 +60,10 @@ TO_REDACT = {
     "user_id",
     "username",
     "website_cookies",
-    "x-adp-signature",
-    "x-adp-token",
-    "x-amz-access-token",
-    "x-amzn-authorization",
 }
 
 # Partially shown so log lines of different accounts can be told apart
 TO_OBFUSCATE = {
-    "account_customer_id",
     "customerId",
     "destinationUserId",
     "deviceOwnerCustomerId",
@@ -236,10 +208,10 @@ def _scrub_fields(
             _scrub_fields(item, field_names, replacement, next_depth) for item in obj
         )
 
-    if isinstance(obj, (set, frozenset)):
-        return type(obj)(
+    if isinstance(obj, set):
+        return {
             _scrub_fields(item, field_names, replacement, next_depth) for item in obj
-        )
+        }
 
     return obj
 
