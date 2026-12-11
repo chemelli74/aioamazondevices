@@ -47,7 +47,7 @@ from .exceptions import (
     CannotRetrieveData,
 )
 from .structures import AmazonSaveDataConfig
-from .utils import _LOGGER, scrub_fields
+from .utils import _LOGGER
 
 
 class AmazonSessionStateData:
@@ -300,13 +300,7 @@ class AmazonHttpWrapper:
         fail_fast: bool = False,
     ) -> tuple[BeautifulSoup, ClientResponse]:
         """Return request response context data."""
-        _LOGGER.debug(
-            "%s request: %s with payload %s [json=%s]",
-            method,
-            url,
-            scrub_fields(input_data) if input_data else None,
-            json_data,
-        )
+        _LOGGER.debug("Amazon HTTP request: %s", method)
 
         headers = DEFAULT_HEADERS.copy()
         headers.update({"User-Agent": REQUEST_AGENT["Browser"]})
@@ -315,17 +309,14 @@ class AmazonHttpWrapper:
         headers.update({"x-amzn-build-version": __version__})
 
         if extended_headers:
-            _LOGGER.debug("Adding to headers: %s", scrub_fields(extended_headers))
             headers.update(extended_headers)
 
         if self._csrf_cookie:
             csrf = {CSRF_COOKIE: self._csrf_cookie}
-            _LOGGER.debug("Adding to headers: %s", csrf)
             headers.update(csrf)
 
         if json_data:
             json_header = {"Content-Type": "application/json; charset=utf-8"}
-            _LOGGER.debug("Adding to headers: %s", json_header)
             headers.update(json_header)
 
         _cookies = (
@@ -350,7 +341,7 @@ class AmazonHttpWrapper:
         for delay in retry_delays:
             if delay:
                 _LOGGER.info(
-                    "Sleeping for %s seconds before retrying API call to %s", delay, url
+                    "Sleeping for %s seconds before retrying Amazon API call", delay
                 )
                 await asyncio.sleep(delay)
 
@@ -363,7 +354,7 @@ class AmazonHttpWrapper:
                 )
 
             except (TimeoutError, ClientConnectionError) as exc:
-                _LOGGER.warning("Connection error to %s: %s", url, repr(exc))
+                _LOGGER.warning("Amazon HTTP connection error")
                 raise CannotConnect(f"Connection error during {method}") from exc
 
             # Retry with a delay only for specific HTTP status
@@ -377,16 +368,9 @@ class AmazonHttpWrapper:
 
         if csrf_value := resp.cookies.get(CSRF_COOKIE, Morsel()).value:
             self._csrf_cookie = csrf_value
-            _LOGGER.debug("CSRF cookie value: <%s> [%s]", self._csrf_cookie, url)
 
         content_type: str = resp.headers.get("Content-Type", "")
-        _LOGGER.debug(
-            "Response for url %s :\nstatus      : %s \
-                                  \ncontent type: %s ",
-            url,
-            resp.status,
-            content_type,
-        )
+        _LOGGER.debug("Amazon HTTP response status: %s", resp.status)
 
         if resp.status != HTTPStatus.OK:
             if resp.status in [
@@ -433,7 +417,7 @@ class AmazonHttpWrapper:
                 # generated key to convert list to dict
                 data = {ARRAY_WRAPPER: data}
             if description:
-                _LOGGER.debug("JSON '%s' data: %s", description, scrub_fields(data))
+                _LOGGER.debug("Amazon JSON response parsed")
             return cast("dict[str, Any]", data)
         except ContentTypeError as exc:
             if URI_SIGNIN in raw_resp.url.path:
