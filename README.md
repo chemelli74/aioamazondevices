@@ -226,3 +226,9 @@ This package was created with
 [Copier](https://copier.readthedocs.io/) and the
 [browniebroke/pypackage-template](https://github.com/browniebroke/pypackage-template)
 project template.
+
+### HTTP/2 reconnection
+
+The reconnect delay remains capped at ten minutes. One immediate restart is
+allowed for a changed AVS endpoint; repeated immediate restarts use the normal
+reconnect backoff to avoid a tight retry loop.
