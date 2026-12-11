@@ -423,3 +423,36 @@ async def test_clear_cookies(api: AmazonEchoApi, client_session: ClientSession) 
 
     assert len(client_session.cookie_jar) == 0
     assert wrapper._csrf_cookie is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({REFRESH_ACCESS_TOKEN: None}, id="null"),
+        pytest.param({REFRESH_ACCESS_TOKEN: ""}, id="empty"),
+        pytest.param({REFRESH_ACCESS_TOKEN: "   "}, id="blank"),
+        pytest.param({REFRESH_ACCESS_TOKEN: 123}, id="number"),
+        pytest.param({REFRESH_ACCESS_TOKEN: True}, id="boolean"),
+        pytest.param({REFRESH_ACCESS_TOKEN: ["invalid"]}, id="list"),
+        pytest.param({REFRESH_ACCESS_TOKEN: {"value": "invalid"}}, id="object"),
+    ],
+)
+async def test_invalid_access_token_refresh_keeps_existing_token(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[..., AsyncMock],
+    response: dict[str, Any],
+) -> None:
+    """A malformed refresh response must not overwrite an existing token."""
+    api._session_state_data.login_stored_data = {
+        "refresh_token": TEST_REFRESH_TOKEN,
+        REFRESH_ACCESS_TOKEN: TEST_ACCESS_TOKEN,
+    }
+    mock_json_response(response)
+
+    assert await api._http_wrapper.refresh_data(REFRESH_ACCESS_TOKEN) == (False, {})
+    assert api._session_state_data.login_stored_data == {
+        "refresh_token": TEST_REFRESH_TOKEN,
+        REFRESH_ACCESS_TOKEN: TEST_ACCESS_TOKEN,
+    }
