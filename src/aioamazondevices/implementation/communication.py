@@ -10,6 +10,7 @@ from yarl import URL
 from aioamazondevices.const.devices import (
     ENDPOINT_ONLY_DEVICES,
     SPEAKER_GROUP_FAMILY,
+    VOX_ACCESSORY_FAMILY,
 )
 from aioamazondevices.const.http import COMM_SITE, REQUEST_AGENT, URI_COMM_PREFERENCES
 from aioamazondevices.exceptions import CannotRetrieveData
@@ -78,6 +79,11 @@ class AlexaCommunicationsHandler:
             if (
                 device.device_family == SPEAKER_GROUP_FAMILY
                 or device.device_type in ENDPOINT_ONLY_DEVICES
+                or (
+                    # app-tethered accessories (e.g. earbuds) never allow them
+                    device.device_family == VOX_ACCESSORY_FAMILY
+                    and "FAR_FIELD_WAKE_WORD" not in device.capabilities
+                )
             ):
                 # avoid unnecessary call for devices that don't support communications
                 continue

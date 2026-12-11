@@ -1,0 +1,52 @@
+{
+  "devices": [
+    {
+      "accountName": "User's 3rd WF-1000XM4",
+      "appDeviceList": [],
+      "associatedUnitIds": null,
+      "capabilities": [
+        "DREAM_TRAINING",
+        "KINDLE_BOOKS",
+        "TUNE_IN",
+        "SLEEP",
+        "MICROPHONE",
+        "I_HEART_RADIO",
+        "VOLUME_SETTING",
+        "SUPPORTS_CONNECTED_HOME_CLOUD_ONLY",
+        "TOUCH_INITIATED",
+        "HANDS_FREE",
+        "TIDAL",
+        "TIMERS_AND_ALARMS",
+        "MUSIC_SKILL",
+        "AUDIO_PLAYER",
+        "GOLDFISH",
+        "ADAPTIVE_LISTENING",
+        "AMAZON_MUSIC",
+        "DEREGISTER_DEVICE",
+        "AUDIBLE",
+        "PERSISTENT_CONNECTION",
+        "SIRIUSXM",
+        "CHANGE_NAME",
+        "APPLE_MUSIC",
+        "DEEZER"
+      ],
+      "charging": null,
+      "clusterMembers": [],
+      "deviceAccountId": "REDACTED_ACCOUNT_ID_01",
+      "deviceFamily": "THIRD_PARTY_VOX_ACCESSORY",
+      "deviceOwnerCustomerId": "REDACTED_CUSTOMER_ID_01",
+      "deviceType": "A3QS1XP2U6UJX9",
+      "deviceTypeFriendlyName": "WF-1000XM4",
+      "essid": null,
+      "language": null,
+      "macAddress": null,
+      "online": false,
+      "parentClusters": [],
+      "postalCode": null,
+      "registrationId": null,
+      "remainingBatteryLevel": null,
+      "serialNumber": "REDACTED_SERIAL_01",
+      "softwareVersion": "0"
+    }
+  ]
+}
