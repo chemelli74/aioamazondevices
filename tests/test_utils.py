@@ -97,14 +97,14 @@ def test_check_and_log_graphql_errors_no_errors(
         pytest.param(
             {"errors": [{"message": "Failed", "path": ["listEndpoints"]}, {}]},
             [
-                "Error running query: TEST_QUERY - Failed for path ['listEndpoints']",
-                "Error running query: TEST_QUERY - Unknown error for path Unknown path",
+                "Error running query: TEST_QUERY",
+                "Error running query: TEST_QUERY",
             ],
             id="every-error",
         ),
         pytest.param(
             {ARRAY_WRAPPER: [{"errors": [{"message": "Boom", "path": "x"}]}]},
-            ["Error running query: TEST_QUERY - Boom for path x"],
+            ["Error running query: TEST_QUERY"],
             id="array-wrapped",
         ),
     ],
@@ -325,3 +325,75 @@ def test_scrub_fields_redacts_only_customer_name() -> None:
             }
         ],
     }
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        pytest.param(None, id="null"),
+        pytest.param("synthetic-marker", id="string"),
+        pytest.param({"message": "synthetic-marker"}, id="object"),
+    ],
+)
+def test_graphql_malformed_errors_are_safe(
+    errors: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An invalid errors field fails safely with a static diagnostic."""
+    assert check_and_log_graphql_errors("TEST_QUERY", {"errors": errors})
+    assert "synthetic-marker" not in caplog.text
+    assert [record.getMessage() for record in caplog.records] == [
+        "Malformed GraphQL errors in TEST_QUERY"
+    ]
+
+
+def test_graphql_error_details_are_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """Do not log server-provided error messages, paths or extensions."""
+    marker = "synthetic-marker"
+    response = {
+        ARRAY_WRAPPER: [
+            {
+                "errors": [
+                    {"message": marker, "path": [marker], "extensions": {"x": marker}},
+                    marker,
+                    None,
+                ]
+            }
+        ]
+    }
+    assert check_and_log_graphql_errors("TEST_QUERY", response)
+    assert marker not in caplog.text
+    assert [record.getMessage() for record in caplog.records] == [
+        "Error running query: TEST_QUERY"
+    ] * 3
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({ARRAY_WRAPPER: None}, id="null-wrapper"),
+        pytest.param({ARRAY_WRAPPER: []}, id="empty-wrapper"),
+        pytest.param({ARRAY_WRAPPER: ["synthetic-marker"]}, id="nonobject"),
+        pytest.param({ARRAY_WRAPPER: {0: {"data": {}}}}, id="object-wrapper"),
+    ],
+)
+def test_graphql_invalid_envelope(
+    response: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Handle a malformed envelope through the structural validator."""
+    assert not check_and_log_graphql_errors("TEST_QUERY", response)
+    assert validate_graphql_endpoint_shape("TEST_QUERY", response) is None
+    assert [record.getMessage() for record in caplog.records] == [
+        "Malformed endpoint data received in TEST_QUERY"
+    ]
+    assert "synthetic-marker" not in caplog.text
+
+
+def test_graphql_malformed_endpoint_entry(caplog: pytest.LogCaptureFixture) -> None:
+    """Reject lists containing nonobject endpoints without logging their data."""
+    response = {"data": {"listEndpoints": {"endpoints": [{}, "synthetic-marker"]}}}
+    assert validate_graphql_endpoint_shape("TEST_QUERY", response) is None
+    assert [record.getMessage() for record in caplog.records] == [
+        "Malformed endpoint data received in TEST_QUERY"
+    ]
+    assert "synthetic-marker" not in caplog.text
