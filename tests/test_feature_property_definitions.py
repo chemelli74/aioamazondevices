@@ -5,7 +5,12 @@
 
 import pytest
 
-from aioamazondevices.const.devices import DEVICE_TYPE_AQM, DEVICE_TYPE_THERMOSTAT
+from aioamazondevices.const.devices import (
+    DEVICE_TYPE_AQM,
+    DEVICE_TYPE_SMART_PLUG_GEN1,
+    DEVICE_TYPE_SMART_PLUG_GEN2,
+    DEVICE_TYPE_THERMOSTAT,
+)
 from aioamazondevices.const.sensors import SENSOR_TEMPLATES
 from aioamazondevices.implementation import feature_property_definitions
 from aioamazondevices.implementation.feature_property_definitions import (
@@ -121,3 +126,20 @@ def test_untemplated_property_has_no_definition(
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        pytest.param(DEVICE_TYPE_SMART_PLUG_GEN1, id="smart-plug-gen1"),
+        pytest.param(DEVICE_TYPE_SMART_PLUG_GEN2, id="smart-plug-gen2"),
+    ],
+)
+def test_smart_plug_power_uses_plug_power_sensor(device_type: str) -> None:
+    """The smart plugs' power feature maps to the plug_power sensor."""
+    definition = resolve_feature_property_definition(
+        device_type, "power", "", "powerState"
+    )
+
+    assert definition is not None
+    assert definition.key == "plug_power"
