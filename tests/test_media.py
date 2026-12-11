@@ -537,7 +537,7 @@ async def test_send_media_command_delegates_to_handler(
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
     monkeypatch.setattr(api._media_handler, "send_media_command", handler_command)
 
-    await api.send_media_command(media_device, command, setting)
+    await api.send_media_command(media_device, command, command_setting=setting)
 
     handler_command.assert_awaited_once_with(media_device, command, setting)
     send_message.assert_not_awaited()

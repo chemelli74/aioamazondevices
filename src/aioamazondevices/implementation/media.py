@@ -245,7 +245,7 @@ class AmazonMediaHandler:
         self,
         device: AmazonDevice,
         command: AmazonMediaControls,
-        setting: bool | None = None,
+        command_setting: bool | None = None,
     ) -> None:
         """Send media control command."""
         query_string = {
@@ -257,8 +257,8 @@ class AmazonMediaHandler:
         )
         url = url.with_query(query_string)
         payload: dict[str, Any] = {"type": command.value}
-        if setting is not None:
-            payload[command.name.lower()] = setting
+        if command_setting is not None:
+            payload[command.name.lower()] = command_setting
         await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
             url=url,
