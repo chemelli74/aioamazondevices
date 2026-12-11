@@ -418,7 +418,7 @@ async def test_handler_send_media_command_posts_command(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("setting", "expected_payload"),
+    ("command_setting", "expected_payload"),
     [
         pytest.param(
             True,
@@ -436,7 +436,7 @@ async def test_handler_send_media_command_posts_setting(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     make_device: Callable[..., AmazonDevice],
-    setting: bool,
+    command_setting: bool,
     expected_payload: dict[str, Any],
 ) -> None:
     """A setting is added to the payload under the lower-cased command name."""
@@ -444,7 +444,9 @@ async def test_handler_send_media_command_posts_setting(
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
     handler = api._media_handler
 
-    await handler.send_media_command(media_device, AmazonMediaControls.Shuffle, setting)
+    await handler.send_media_command(
+        media_device, AmazonMediaControls.Shuffle, command_setting
+    )
 
     session_request.assert_awaited_once_with(
         method=HTTPMethod.POST,
@@ -512,7 +514,7 @@ async def test_send_media_command_stop_uses_sequence_per_member(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "command_setting",
+    "command_tuple",
     [
         pytest.param((AmazonMediaControls.Play, None), id="play"),
         pytest.param((AmazonMediaControls.Pause, None), id="pause"),
@@ -529,17 +531,17 @@ async def test_send_media_command_delegates_to_handler(
     monkeypatch: pytest.MonkeyPatch,
     send_message: AsyncMock,
     make_device: Callable[..., AmazonDevice],
-    command_setting: tuple[AmazonMediaControls, bool | None],
+    command_tuple: tuple[AmazonMediaControls, bool | None],
 ) -> None:
     """Commands other than Stop go to the media control endpoint with the setting."""
-    command, setting = command_setting
+    command, command_setting = command_tuple
     handler_command = AsyncMock()
     media_device = make_device(TEST_SERIAL_1, media_player_supported=True)
     monkeypatch.setattr(api._media_handler, "send_media_command", handler_command)
 
-    await api.send_media_command(media_device, command, command_setting=setting)
+    await api.send_media_command(media_device, command, command_setting=command_setting)
 
-    handler_command.assert_awaited_once_with(media_device, command, setting)
+    handler_command.assert_awaited_once_with(media_device, command, command_setting)
     send_message.assert_not_awaited()
 
 
