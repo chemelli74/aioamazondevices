@@ -46,6 +46,7 @@ from .exceptions import (
     CannotConnect,
     CannotRetrieveData,
 )
+from .security import RETAIL_HOSTS, validate_https_url
 from .structures import AmazonSaveDataConfig
 from .utils import _LOGGER, scrub_fields
 
@@ -133,8 +134,10 @@ class AmazonSessionStateData:
 
     def country_specific_data(self, login_site: str) -> None:
         """Set country specific data."""
-        # Force lower case
-        domain = login_site.replace("https://www.amazon.", "").lower()
+        site = validate_https_url(
+            login_site, allowed_hosts=RETAIL_HOSTS, origin_only=True
+        )
+        domain = (site.raw_host or "").removeprefix("www.amazon.")
         country_code = domain.split(".")[-1] if domain != "com" else "us"
 
         lang_object = Language.make(territory=country_code.upper())
