@@ -1,0 +1,50 @@
+{
+  "devices": [
+    {
+      "accountName": "Living Room Fire TV",
+      "appDeviceList": [],
+      "associatedUnitIds": null,
+      "capabilities": [
+        "MULTI_WAKEWORDS_SUPPORTED",
+        "FLASH_BRIEFING",
+        "SUPPORTS_SOFTWARE_VERSION",
+        "SUPPORTS_CONNECTED_HOME_CLOUD_ONLY",
+        "CUSTOM_ALARM_TONE",
+        "SUPPORTS_LOCALE",
+        "LIVE_VIEW",
+        "SUPPORTS_LOCALE_SWITCH",
+        "EARCONS",
+        "CHANGE_NAME",
+        "SHARKNADO",
+        "SOUND_SETTINGS",
+        "VOLUME_SETTING",
+        "TIMERS_AND_ALARMS",
+        "ADAPTIVE_LISTENING",
+        "ACTIVE_AFTER_FRO",
+        "REMINDERS",
+        "SPEECH_RECOGNIZER_USS",
+        "PERSISTENT_CONNECTION",
+        "DIALOG_INTERFACE_VERSION",
+        "MICROPHONE",
+        "ARTHUR_TARGET"
+      ],
+      "charging": null,
+      "clusterMembers": [],
+      "deviceAccountId": "REDACTED_ACCOUNT_ID_01",
+      "deviceFamily": "FIRE_TV",
+      "deviceOwnerCustomerId": "REDACTED_CUSTOMER_ID_01",
+      "deviceType": "A1Q6UGEXJZWJQ0",
+      "deviceTypeFriendlyName": null,
+      "essid": null,
+      "language": null,
+      "macAddress": null,
+      "online": true,
+      "parentClusters": [],
+      "postalCode": null,
+      "registrationId": null,
+      "remainingBatteryLevel": null,
+      "serialNumber": "REDACTED_SERIAL_01",
+      "softwareVersion": "33018557316"
+    }
+  ]
+}
