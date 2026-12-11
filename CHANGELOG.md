@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.2.1 (2026-12-11)
+
+### Bug fixes
+
+- Replace orjson with meteorjson ([`3bbcdc1`](https://github.com/chemelli74/aioamazondevices/commit/3bbcdc1f948a6a81ec6c9ca5331dabde801fca7b))
+
+
 ## v18.2.0 (2026-12-10)
 
 ### Features

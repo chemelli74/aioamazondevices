@@ -13,7 +13,7 @@ from typing import Any
 
 import anyio
 import httpx
-import orjson
+import meteorjson
 from aiosignal import Signal
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated
@@ -409,7 +409,7 @@ class AmazonHTTP2Client:
         }
 
         files = {
-            "metadata": (None, orjson.dumps(metadata), "application/json"),
+            "metadata": (None, meteorjson.dumps(metadata), "application/json"),
         }
 
         response = await self._http2_client.post(

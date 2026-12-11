@@ -1,6 +1,6 @@
 [project]
 name = "aioamazondevices"
-version = "18.2.0"
+version = "18.2.1"
 requires-python = ">=3.13"
 description = "Python library to control Amazon devices"
 authors = [
@@ -26,7 +26,7 @@ dependencies = [
 "beautifulsoup4",
 "httpx[http2]",
 "langcodes",
-"orjson (>=3.13.0,<4)",
+"meteorjson (>=3.13.0,<4)",
 "python-dateutil",
 ]
 
@@ -123,7 +123,7 @@ allow_untyped_defs = true
 disallow_untyped_decorators = false
 
 [tool.pylint.MASTER]
-extension-pkg-allow-list = ["orjson"]
+extension-pkg-allow-list = ["meteorjson"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
