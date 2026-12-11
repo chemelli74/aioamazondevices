@@ -1,5 +1,40 @@
 # Changelog
 
+## v18.2.1 (2026-12-11)
+
+### Bug fixes
+
+- Replace orjson with meteorjson ([`3bbcdc1`](https://github.com/chemelli74/aioamazondevices/commit/3bbcdc1f948a6a81ec6c9ca5331dabde801fca7b))
+
+
+## v18.2.0 (2026-12-10)
+
+### Features
+
+- Add ip address, mac address and connection type to devices ([`07c7b3d`](https://github.com/chemelli74/aioamazondevices/commit/07c7b3df65b668a96df4e62c8478b493f50f393f))
+
+
+## v18.1.2 (2026-12-10)
+
+### Bug fixes
+
+- Build the alexa app user agent from amazon_app_name ([`bf52bfe`](https://github.com/chemelli74/aioamazondevices/commit/bf52bfecd2821389154e0b4aa5d4ac65b37bf2a9))
+
+
+## v18.1.1 (2026-12-10)
+
+### Bug fixes
+
+- Use the real alexa app name and add library_app_name for registration ([`6872429`](https://github.com/chemelli74/aioamazondevices/commit/6872429abf012d3b77db9c93ca8ca2b1f84ca97a))
+
+
+## v18.1.0 (2026-12-08)
+
+### Features
+
+- Add devices count to noonlinedeviceserror ([`087f081`](https://github.com/chemelli74/aioamazondevices/commit/087f081af25304e3bd5fb692d83066a09a375d4e))
+
+
 ## v18.0.5 (2026-12-04)
 
 ### Bug fixes

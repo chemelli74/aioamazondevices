@@ -28,6 +28,7 @@ from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateD
 from aioamazondevices.implementation.feature_property_definitions import (
     resolve_feature_property_definition,
 )
+from aioamazondevices.implementation.network import AmazonNetworkHandler
 from aioamazondevices.structures import AmazonDevice, AmazonDeviceFeature
 from aioamazondevices.utils import (
     _LOGGER,
@@ -192,10 +193,12 @@ class AmazonDeviceHandler:
         self,
         http_wrapper: AmazonHttpWrapper,
         session_state_data: AmazonSessionStateData,
+        network_handler: AmazonNetworkHandler,
     ) -> None:
         """Initialize AmazonDeviceHandler class."""
         self._session_state_data = session_state_data
         self._http_wrapper = http_wrapper
+        self._network_handler = network_handler
         self._final_devices: dict[str, AmazonDevice] = {}
         self._endpoint_states: dict[str, dict[str, Any]] = {}
 
@@ -249,6 +252,14 @@ class AmazonDeviceHandler:
                 for endpoint, _ in selected_devices.values()
                 if (endpoint_id := endpoint.get("endpointId"))
             ]
+        )
+
+        await self._network_handler.update_network_info(
+            {
+                serial_number: base_device
+                for serial_number, (_, base_device) in selected_devices.items()
+                if base_device
+            }
         )
 
         devices: dict[str, AmazonDevice] = {}
@@ -383,6 +394,7 @@ class AmazonDeviceHandler:
             communication_settings={},
             # only devices-v2 devices can be spoken to, speaker groups aside
             voice_control_supported=bool(base) and family != SPEAKER_GROUP_FAMILY,
+            network_info=self._network_handler.network_info.get(serial_number),
             features=features,
             unsupported_features=unsupported_features,
         )
