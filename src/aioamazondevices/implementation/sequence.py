@@ -10,7 +10,7 @@ from http import HTTPMethod
 from itertools import groupby
 from typing import Any
 
-import orjson
+import meteorjson
 from yarl import URL
 
 from aioamazondevices.const.http import (
@@ -97,7 +97,7 @@ class AmazonSequenceHandler:
 
         node_data = {
             "behaviorId": "PREVIEW",
-            "sequenceJson": orjson.dumps(sequence).decode("utf-8"),
+            "sequenceJson": meteorjson.dumps(sequence).decode("utf-8"),
             "status": "ENABLED",
         }
 

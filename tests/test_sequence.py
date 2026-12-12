@@ -9,7 +9,7 @@ from http import HTTPMethod
 from typing import Any
 from unittest.mock import AsyncMock, call
 
-import orjson
+import meteorjson
 import pytest
 from yarl import URL
 
@@ -310,7 +310,7 @@ async def test_post_sequences_groups_devices_in_parallel(
     input_data = kwargs["input_data"]
     assert input_data["behaviorId"] == "PREVIEW"
     assert input_data["status"] == "ENABLED"
-    assert orjson.loads(input_data["sequenceJson"]) == {
+    assert meteorjson.loads(input_data["sequenceJson"]) == {
         "@type": "com.amazon.alexa.behaviors.model.Sequence",
         "startNode": {
             "@type": "com.amazon.alexa.behaviors.model.SerialNode",

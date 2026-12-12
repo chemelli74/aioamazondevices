@@ -78,6 +78,15 @@ class AmazonDeviceFeature:
 
 
 @dataclass
+class AmazonNetworkInfo:
+    """Network info of a device."""
+
+    ip_addresses: list[str]
+    mac_address: str | None
+    connection_type: str | None
+
+
+@dataclass
 class AmazonDevice:
     """Amazon device class."""
 
@@ -102,6 +111,7 @@ class AmazonDevice:
     media_player_supported: bool
     communication_settings: dict[str, str]
     voice_control_supported: bool
+    network_info: AmazonNetworkInfo | None
     # features split by property: those with a sensor template for this device
     # type, then all the others, so a feature can be in both. Support depends
     # only on the template, not on the current value or a NOT_FOUND error.

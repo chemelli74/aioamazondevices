@@ -6,7 +6,7 @@
 from collections.abc import Callable
 from pathlib import Path
 
-import orjson
+import meteorjson
 import pytest
 
 from aioamazondevices.api import (
@@ -30,7 +30,7 @@ async def test_set_default_device_persists_serial(
     await api.set_default_device(device)
 
     settings_file = tmp_path / SETTINGS_FILENAME
-    assert orjson.loads(settings_file.read_bytes()) == {
+    assert meteorjson.loads(settings_file.read_bytes()) == {
         SETTINGS_DEFAULT_DEVICE: TEST_SERIAL_1
     }
 
@@ -53,15 +53,15 @@ async def test_get_default_device_returns_device_just_set(
     "settings_bytes",
     [
         pytest.param(
-            orjson.dumps({SETTINGS_DEFAULT_DEVICE: TEST_SERIAL_1}),
+            meteorjson.dumps({SETTINGS_DEFAULT_DEVICE: TEST_SERIAL_1}),
             id="persisted-serial-matches-device",
         ),
         pytest.param(
-            orjson.dumps({SETTINGS_DEFAULT_DEVICE: TEST_SERIAL_2}),
+            meteorjson.dumps({SETTINGS_DEFAULT_DEVICE: TEST_SERIAL_2}),
             id="persisted-serial-is-stale",
         ),
         pytest.param(b"not valid json", id="malformed-json"),
-        pytest.param(orjson.dumps([1, 2, 3]), id="non-object-json"),
+        pytest.param(meteorjson.dumps([1, 2, 3]), id="non-object-json"),
     ],
 )
 async def test_init_default_device_resolves_persisted_or_falls_back(
@@ -133,8 +133,11 @@ async def test_init_default_device_raises_without_online_devices(
     offline_device = make_device(TEST_SERIAL_1, online=False)
     api._device_handler._final_devices = {offline_device.serial_number: offline_device}
 
-    with pytest.raises(NoOnlineDevicesError):
+    with pytest.raises(NoOnlineDevicesError) as exc_info:
         await api._init_default_device()
+
+    assert exc_info.value.devices_count == 1
+    assert str(exc_info.value) == "1 devices found, none online"
 
 
 @pytest.mark.anyio
