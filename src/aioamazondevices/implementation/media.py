@@ -188,7 +188,12 @@ class AmazonMediaHandler:
                 pause_enabled=transport.get("playPause") == "ENABLED",
                 seek_forward_enabled=transport.get("seekForward") == "ENABLED",
                 seek_back_enabled=transport.get("seekBack") == "ENABLED",
-                shuffle_enabled=transport.get("shuffle") == "ENABLED",
+                shuffle_enabled=transport.get("shuffle") in ("ENABLED", "SELECTED"),
+                shuffle_on=(
+                    transport.get("shuffle") == "SELECTED"
+                    if transport.get("shuffle") in ("ENABLED", "SELECTED")
+                    else None
+                ),
                 repeat_enabled=transport.get("repeat") == "ENABLED",
                 media_length=(
                     int(str_media_length) // 1000

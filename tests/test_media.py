@@ -50,6 +50,7 @@ EMPTY_MEDIA_STATE = AmazonMediaState(
     seek_forward_enabled=False,
     seek_back_enabled=False,
     shuffle_enabled=False,
+    shuffle_on=None,
     repeat_enabled=False,
     media_length=None,
     media_position=None,
@@ -339,6 +340,7 @@ async def test_sync_media_state_parses_now_playing(
         seek_forward_enabled=True,
         seek_back_enabled=False,
         shuffle_enabled=True,
+        shuffle_on=False,
         repeat_enabled=False,
         media_length=245,
         media_position=61,
@@ -350,6 +352,40 @@ async def test_sync_media_state_parses_now_playing(
         dataclasses.replace(media_states[TEST_SERIAL_2], media_position_updated_at=None)
         == EMPTY_MEDIA_STATE
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("transport", "expected_enabled_on"),
+    [
+        pytest.param({"shuffle": "SELECTED"}, (True, True), id="selected"),
+        pytest.param({"shuffle": "ENABLED"}, (True, False), id="enabled"),
+        pytest.param({"shuffle": "DISABLED"}, (False, None), id="disabled"),
+        pytest.param({"shuffle": "HIDDEN"}, (False, None), id="hidden"),
+        pytest.param({}, (False, None), id="missing"),
+    ],
+)
+async def test_sync_media_state_parses_shuffle(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    make_device: Callable[..., AmazonDevice],
+    transport: dict[str, str],
+    expected_enabled_on: tuple[bool, bool | None],
+) -> None:
+    """The shuffle transport value maps to shuffle_enabled and shuffle_on."""
+    now_playing = {"playerState": "PLAYING", "transport": transport}
+    get_media_states = AsyncMock(
+        return_value={TEST_SERIAL_1: {"nowPlayingData": now_playing}}
+    )
+    handler = api._media_handler
+    monkeypatch.setattr(handler, "_get_media_states", get_media_states)
+
+    await handler.sync_media_state(
+        {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+    )
+
+    state = (await handler.media_states)[TEST_SERIAL_1]
+    assert (state.shuffle_enabled, state.shuffle_on) == expected_enabled_on
 
 
 @pytest.mark.anyio
