@@ -783,7 +783,11 @@ class AmazonEchoApi:
         await self._sequence_handler.update_routines()
 
     async def send_media_command(
-        self, device: AmazonDevice, command: AmazonMediaControls
+        self,
+        device: AmazonDevice,
+        command: AmazonMediaControls,
+        *,
+        command_setting: bool | None = None,
     ) -> None:
         """Send media control command."""
         if command == AmazonMediaControls.Stop:
@@ -791,7 +795,7 @@ class AmazonEchoApi:
                 device, AmazonSequenceType.Stop, ""
             )
             return
-        await self._media_handler.send_media_command(device, command)
+        await self._media_handler.send_media_command(device, command, command_setting)
 
     async def set_do_not_disturb(self, device: AmazonDevice, enable: bool) -> None:
         """Set Do Not Disturb status for a device."""
