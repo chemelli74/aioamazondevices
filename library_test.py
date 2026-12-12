@@ -40,6 +40,7 @@ from aioamazondevices.structures import (
     AmazonMusicProvider,
     AmazonSaveDataConfig,
     AmazonSchedule,
+    AmazonTimer,
 )
 
 SAVE_PATH = "out"
@@ -229,6 +230,17 @@ def format_features(features: dict[str, dict[str, AmazonDeviceFeature]]) -> str:
     )
 
 
+def print_timers(timers: dict[str, list[AmazonTimer]]) -> None:
+    """Print the current timer list, grouped by device serial."""
+    print("-" * 20)
+    print("Timers updated:")
+    for serial, device_timers in timers.items():
+        print(f"   {serial}:")
+        for timer in device_timers:
+            print(f"      {timer}")
+    print("-" * 20)
+
+
 async def wait_action_complete(sleep: int = 5) -> None:
     """Wait for an action to complete."""
     print(f"Waiting for {sleep}s before next test")
@@ -239,6 +251,8 @@ async def main() -> None:
     """Run main."""
     media_states: dict[str, AmazonMediaState] = {}
     notifications: dict[str, dict[str, AmazonSchedule]] = {}
+    timers: dict[str, list[AmazonTimer]] = {}
+    timers_received = False
 
     async def media_state_event_handler(
         media_state: dict[str, AmazonMediaState],
@@ -253,6 +267,16 @@ async def main() -> None:
         """Handle pushed notification changed events."""
         notifications.clear()
         notifications.update(notification_map)
+
+    async def timers_event_handler(
+        timers_map: dict[str, list[AmazonTimer]],
+    ) -> None:
+        """Handle pushed timer list changed events."""
+        nonlocal timers_received
+        timers_received = True
+        timers.clear()
+        timers.update(timers_map)
+        print_timers(timers)
 
     _, args = await get_arguments()
 
@@ -282,6 +306,8 @@ async def main() -> None:
     api.on_media_state_event.freeze()
     api.on_notification_event.append(notification_event_handler)
     api.on_notification_event.freeze()
+    api.on_timers_event.append(timers_event_handler)
+    api.on_timers_event.freeze()
 
     try:
         try:
@@ -326,6 +352,7 @@ async def main() -> None:
             sys.exit(0)  # cleanup in finally
 
         await api.sync_notifications()
+        await api.sync_timers()
 
         print("Devices count  :", len(devices))
         print("-" * 20)
@@ -343,6 +370,9 @@ async def main() -> None:
             print(f"   Device software version: {device.software_version}")
             device_notifications = notifications.get(device.serial_number, {})
             print(f"   Device notifications: {len(device_notifications)}")
+            device_timers = timers.get(device.serial_number, [])
+            timer_count = len(device_timers) if timers_received else "unavailable"
+            print(f"   Device timers: {timer_count}")
             print(f"   Device communications: {device_comm_settings}")
             print(f"   Device supported features: {format_features(device.features)}")
             print(
