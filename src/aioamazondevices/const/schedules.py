@@ -14,6 +14,12 @@ NOTIFICATIONS_SUPPORTED = [
     NOTIFICATION_TIMER,
 ]
 
+# Timer statuses as returned by the notifications endpoint. OFF marks a timer
+# that has already fired; only running and paused timers are surfaced.
+TIMER_STATUS_RUNNING = "ON"
+TIMER_STATUS_PAUSED = "PAUSED"
+TIMER_STATUSES_ACTIVE = (TIMER_STATUS_RUNNING, TIMER_STATUS_PAUSED)
+
 # Amazon emits several NotificationChange events for a single user action.
 # Wait for the burst to settle before hitting the notifications endpoint.
 NOTIFICATION_DEBOUNCE_DELAY = 1.0
