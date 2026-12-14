@@ -4,6 +4,7 @@
 """Tests for the AmazonEchoApi public methods and push-event dispatch."""
 
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -127,6 +128,33 @@ async def test_communication_settings(
     await getattr(api, method)(device, value)
 
     handler_mock.assert_awaited_once_with(device, value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        pytest.param("delete_timer", (TEST_SERIAL_1,), id="delete"),
+        pytest.param("pause_timer", (TEST_SERIAL_1,), id="pause"),
+        pytest.param("resume_timer", (TEST_SERIAL_1,), id="resume"),
+        pytest.param(
+            "change_timer", (TEST_SERIAL_1, timedelta(minutes=5)), id="change"
+        ),
+    ],
+)
+async def test_timer_methods_forwarded(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    args: tuple[object, ...],
+) -> None:
+    """Timer operations are forwarded to the notification handler by id."""
+    handler_mock = AsyncMock()
+    monkeypatch.setattr(api._notification_handler, method, handler_mock)
+
+    await getattr(api, method)(*args)
+
+    handler_mock.assert_awaited_once_with(*args)
 
 
 @pytest.mark.anyio
