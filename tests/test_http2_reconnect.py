@@ -42,8 +42,9 @@ class _SyncMocks:
     dnd: AsyncMock = field(default_factory=AsyncMock)
     volumes: AsyncMock = field(default_factory=AsyncMock)
     media: AsyncMock = field(default_factory=AsyncMock)
-    notifications: AsyncMock = field(default_factory=lambda: AsyncMock(return_value={}))
-    timers: AsyncMock = field(default_factory=lambda: AsyncMock(return_value={}))
+    notifications: AsyncMock = field(
+        default_factory=lambda: AsyncMock(return_value=({}, {}))
+    )
 
 
 @pytest.fixture
@@ -77,9 +78,10 @@ def synced_api(
     monkeypatch.setattr(api._media_handler, "sync_device_volumes", sync_mocks.volumes)
     monkeypatch.setattr(api._media_handler, "sync_media_state", sync_mocks.media)
     monkeypatch.setattr(
-        api._notification_handler, "get_notifications", sync_mocks.notifications
+        api._notification_handler,
+        "get_notifications",
+        sync_mocks.notifications,
     )
-    monkeypatch.setattr(api._notification_handler, "get_timers", sync_mocks.timers)
     return api
 
 
@@ -136,7 +138,6 @@ async def test_reconnect_resyncs_pushed_state(
     assert synced_api._dnd_initialized
     assert synced_api._device_volumes_initialized
     sync_mocks.notifications.assert_not_awaited()
-    sync_mocks.timers.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -165,7 +166,7 @@ async def test_reconnect_resyncs_timers_for_subscribers(
 
     await _resync(synced_api)
 
-    sync_mocks.timers.assert_awaited_once()
+    sync_mocks.notifications.assert_awaited_once()
     on_timers_event.assert_awaited_once_with({})
 
 

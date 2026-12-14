@@ -75,34 +75,18 @@ class AmazonNotificationHandler:
         self._raw_notifications = schedules
         return schedules
 
-    async def get_notifications(self) -> dict[str, dict[str, AmazonSchedule]] | None:
-        """Get all notifications."""
-        schedules = await self._fetch_notifications()
-        if schedules is None:
-            return None
-        return self._parse_notifications(schedules)
-
-    async def get_timers(self) -> dict[str, list[AmazonTimer]] | None:
-        """Get all running and paused timers, keyed by device serial.
-
-        Unlike get_notifications, every active timer is returned (not just the
-        next one), so consumers can display the full timer list.
-        """
-        schedules = await self._fetch_notifications()
-        if schedules is None:
-            return None
-        return self._parse_timers(schedules)
-
-    async def get_notifications_and_timers(
+    async def get_notifications(
         self,
     ) -> (
         tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]] | None
     ):
-        """Get notifications and timers from a single endpoint fetch.
+        """Get notification state from a single endpoint fetch.
 
-        Both are parsed from the same response, so a push event (which does
-        not say whether a timer, alarm or reminder changed) refreshes both
-        with one request.
+        Timers are a kind of notification, so both are parsed from the same
+        response and one request feeds both the notification and the timer
+        state. The first map keeps the next active alarm, reminder or timer of
+        each type per device; the second lists every running and paused timer
+        per device, so consumers can show the full timer list.
         """
         schedules = await self._fetch_notifications()
         if schedules is None:

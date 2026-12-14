@@ -101,6 +101,15 @@ def _load_notifications(name: str) -> dict[str, Any]:
     return data
 
 
+async def _get_notifications(
+    api: AmazonEchoApi,
+) -> tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]]:
+    """Fetch notification state, asserting the request did not fail."""
+    result = await api._notification_handler.get_notifications()
+    assert result is not None
+    return result
+
+
 # Timers addressable by id, for the timer mutation tests.
 TIMER_ID = f"{TEST_DEVICE_TYPE}-{TEST_SERIAL_1}-timer"
 BROWSER_UA = {"User-Agent": REQUEST_AGENT["Browser"]}
@@ -121,6 +130,7 @@ def _raw_timer(**overrides: object) -> dict[str, Any]:
         "triggerTime": NOW_MS + 10 * 60_000,
         "remainingTime": 0,
         "originalDurationInMillis": 20 * 60_000,
+        "createdDate": NOW_MS - 10 * 60_000,
         **overrides,
     }
 
@@ -319,7 +329,7 @@ async def test_get_notifications_request(
     """Notifications are requested with a browser user agent."""
     session_request = mock_json_response({"notifications": []})
 
-    assert await api._notification_handler.get_notifications() == {}
+    assert await api._notification_handler.get_notifications() == ({}, {})
 
     session_request.assert_awaited_once_with(
         HTTPMethod.GET,
@@ -375,7 +385,7 @@ async def test_get_notifications_keeps_next_of_each_type(
         }
     )
 
-    notifications = await api._notification_handler.get_notifications()
+    notifications, _ = await _get_notifications(api)
 
     assert notifications == {
         TEST_SERIAL_1: {
@@ -428,7 +438,7 @@ async def test_get_timers_returns_running_and_paused(
         }
     )
 
-    timers = await api._notification_handler.get_timers()
+    _, timers = await _get_notifications(api)
 
     assert timers == {
         TEST_SERIAL_1: [
@@ -474,22 +484,8 @@ async def test_get_timers_without_active_timers_is_empty(
         {"notifications": [_timer(-HOUR_MS, label="done", status="OFF")]}
     )
 
-    assert await api._notification_handler.get_timers() == {}
-
-
-@pytest.mark.anyio
-async def test_get_timers_request_failure_returns_none(
-    api: AmazonEchoApi,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed request returns None, so the known timers are kept."""
-    monkeypatch.setattr(
-        api._http_wrapper,
-        "session_request",
-        AsyncMock(side_effect=CannotRetrieveData("boom")),
-    )
-
-    assert await api._notification_handler.get_timers() is None
+    _, timers = await _get_notifications(api)
+    assert timers == {}
 
 
 # ids as they appear in the captured fixtures below
@@ -508,7 +504,7 @@ async def test_get_timers_from_captured_response(
     """
     mock_json_response(_load_notifications("timers_paused.json"))
 
-    timers = await api._notification_handler.get_timers()
+    _, timers = await _get_notifications(api)
 
     assert timers == {
         TEST_SERIAL_1: [
@@ -543,13 +539,11 @@ async def test_get_timers_resume_keeps_id(
     Captured before (paused) and after (resumed) the resume on a real device.
     """
     mock_json_response(_load_notifications("timers_paused.json"))
-    before = await api._notification_handler.get_timers()
+    _, before = await _get_notifications(api)
 
     mock_json_response(_load_notifications("timers_resumed.json"))
-    after = await api._notification_handler.get_timers()
+    _, after = await _get_notifications(api)
 
-    assert before is not None
-    assert after is not None
     two_min_before = before[TEST_SERIAL_1][1]
     assert two_min_before.id == _TWO_MIN_ID
     assert two_min_before.status == "PAUSED"
@@ -564,10 +558,10 @@ async def test_get_timers_resume_keeps_id(
 
 
 @pytest.mark.anyio
-async def test_get_notifications_and_timers_single_fetch(
+async def test_get_notifications_parses_schedules_and_timers(
     api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
 ) -> None:
-    """Both notifications and timers are parsed from one request."""
+    """Both the schedule map and the timer list are parsed from one request."""
     session_request = mock_json_response(
         {
             "notifications": [
@@ -582,7 +576,7 @@ async def test_get_notifications_and_timers_single_fetch(
         }
     )
 
-    result = await api._notification_handler.get_notifications_and_timers()
+    result = await api._notification_handler.get_notifications()
 
     assert result == (
         {
@@ -606,21 +600,6 @@ async def test_get_notifications_and_timers_single_fetch(
         },
     )
     session_request.assert_awaited_once()
-
-
-@pytest.mark.anyio
-async def test_get_notifications_and_timers_failure_returns_none(
-    api: AmazonEchoApi,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed request returns None, so both known states are kept."""
-    monkeypatch.setattr(
-        api._http_wrapper,
-        "session_request",
-        AsyncMock(side_effect=CannotRetrieveData("boom")),
-    )
-
-    assert await api._notification_handler.get_notifications_and_timers() is None
 
 
 @pytest.mark.anyio
