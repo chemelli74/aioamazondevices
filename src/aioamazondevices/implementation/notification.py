@@ -25,10 +25,15 @@ from aioamazondevices.const.schedules import (
     TIMER_STATUSES_ACTIVE,
     WEEKEND_EXCEPTIONS,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotRetrieveData, InvalidInputError
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 from aioamazondevices.utils import _LOGGER
+
+# Amazon rejects a timer whose resulting trigger time is not in the future
+# ("Cannot set a notification in the past"), so a change can't take the
+# remaining time to zero or below; floor it at one second.
+MIN_TIMER_REMAINING_MS = 1000
 
 
 class AmazonNotificationHandler:
@@ -42,9 +47,13 @@ class AmazonNotificationHandler:
         """Initialize AmazonNotificationHandler class."""
         self._session_state_data = session_state_data
         self._http_wrapper = http_wrapper
+        # the last raw list fetched, kept so the timer mutators can address a
+        # notification by id without an extra round trip: every push-driven sync
+        # refreshes it through this same method
+        self._raw_notifications: list[dict[str, Any]] = []
 
     async def _fetch_notifications(self) -> list[dict[str, Any]] | None:
-        """Fetch the raw notifications list from the endpoint."""
+        """Fetch the raw notifications list from the endpoint, caching it."""
         try:
             _, raw_resp = await self._http_wrapper.session_request(
                 HTTPMethod.GET,
@@ -63,6 +72,7 @@ class AmazonNotificationHandler:
             raw_resp, "notifications"
         )
         schedules: list[dict[str, Any]] = notifications["notifications"]
+        self._raw_notifications = schedules
         return schedules
 
     async def get_notifications(self) -> dict[str, dict[str, AmazonSchedule]] | None:
@@ -207,6 +217,118 @@ class AmazonNotificationHandler:
             device_timers.sort(key=lambda timer: timer.created_at)
 
         return timers
+
+    def _cached_notification(self, notification_id: str) -> dict[str, Any]:
+        """Return the raw notification with the given id from the last sync.
+
+        The timer mutators need the whole object to PUT back (Amazon echoes the
+        full payload), but callers hold only the id (e.g. from an
+        ``AmazonTimer``). A client only ever learns an id from the data a sync
+        published, and that same sync fills this cache, so a live id is always
+        present; an absent id is one that no longer exists.
+        """
+        for schedule in self._raw_notifications:
+            if schedule.get("id") == notification_id:
+                return schedule
+        raise InvalidInputError(f"No notification found with id {notification_id}")
+
+    async def _put_notification(
+        self, notification: dict[str, Any], changes: dict[str, Any]
+    ) -> None:
+        """PUT a notification back with ``changes`` merged over it."""
+        await self._http_wrapper.session_request(
+            HTTPMethod.PUT,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url,
+                URI_NOTIFICATIONS,
+                notification["id"],
+            ),
+            input_data={**notification, **changes},
+            json_data=True,
+        )
+
+    @staticmethod
+    def _timer_remaining_ms(notification: dict[str, Any]) -> int:
+        """Milliseconds left on a timer.
+
+        A running timer's authoritative state is its absolute ``triggerTime``,
+        so derive the remaining time from that; fall back to the stored
+        ``remainingTime`` (used by a paused timer, whose ``triggerTime`` is 0).
+        """
+        trigger_time = notification.get("triggerTime") or 0
+        if trigger_time:
+            now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+            return max(0, trigger_time - now_ms)
+        return notification.get("remainingTime") or 0
+
+    async def delete_timer(self, timer_id: str) -> None:
+        """Delete a timer, completely removing it from the device and the app.
+
+        ``DELETE api/notifications/{id}``. The endpoint also removes alarms and
+        reminders, but this library exposes it only for timers.
+        """
+        await self._http_wrapper.session_request(
+            HTTPMethod.DELETE,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url,
+                URI_NOTIFICATIONS,
+                timer_id,
+            ),
+            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+        )
+
+    async def pause_timer(self, timer_id: str) -> None:
+        """Pause a running timer, keeping its remaining time.
+
+        Mirrors the app's pause: ``status`` becomes ``PAUSED``, ``triggerTime``
+        is cleared and ``remainingTime`` holds the time left (computed from the
+        running timer's ``triggerTime``). Pass the id of a running timer.
+        """
+        notification = self._cached_notification(timer_id)
+        await self._put_notification(
+            notification,
+            {
+                "status": "PAUSED",
+                "triggerTime": 0,
+                "remainingTime": self._timer_remaining_ms(notification),
+            },
+        )
+
+    async def resume_timer(self, timer_id: str) -> None:
+        """Resume a paused timer.
+
+        Inverse of :meth:`pause_timer`: ``status`` returns to ``ON`` while
+        ``triggerTime`` stays ``0`` and the paused ``remainingTime`` is kept.
+        Amazon recomputes the real trigger time from the remaining time. Pass
+        the id of a paused timer.
+        """
+        notification = self._cached_notification(timer_id)
+        await self._put_notification(
+            notification,
+            {"status": "ON", "triggerTime": 0},
+        )
+
+    async def change_timer(self, timer_id: str, delta: timedelta) -> None:
+        """Add (or, with a negative delta, subtract) time on a timer.
+
+        There is no dedicated extend endpoint, but re-arming via the resume
+        mechanism with an adjusted ``remainingTime`` works, even beyond the
+        original duration: ``status`` ``ON``, ``triggerTime`` ``0`` and
+        ``remainingTime`` shifted by ``delta``. (``originalDurationInMillis`` is
+        server-controlled and ignored, so it is left untouched.) The new
+        remaining is floored at ``MIN_TIMER_REMAINING_MS`` because Amazon rejects
+        a trigger time that is not in the future; to end a timer, delete it
+        instead. Works on a running or paused timer.
+        """
+        notification = self._cached_notification(timer_id)
+        delta_ms = int(delta.total_seconds() * 1000)
+        new_remaining = max(
+            MIN_TIMER_REMAINING_MS, self._timer_remaining_ms(notification) + delta_ms
+        )
+        await self._put_notification(
+            notification,
+            {"status": "ON", "triggerTime": 0, "remainingTime": new_remaining},
+        )
 
     def _parse_next_occurrence(
         self,
