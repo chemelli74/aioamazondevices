@@ -19,7 +19,7 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 import httpx
-import orjson
+import meteorjson
 from aiohttp import ClientSession
 from anyio import Path
 from colorlog import ColoredFormatter
@@ -176,13 +176,15 @@ async def save_to_file(
 
     data: str
     if isinstance(raw_data, dict):
-        data = orjson.dumps(raw_data, option=orjson.OPT_INDENT_2).decode("utf-8")
+        data = meteorjson.dumps(raw_data, option=meteorjson.OPT_INDENT_2).decode(
+            "utf-8"
+        )
     elif extension in [HTML_EXTENSION, BIN_EXTENSION]:
         data = raw_data
     else:
-        data = orjson.dumps(
-            orjson.loads(raw_data),
-            option=orjson.OPT_INDENT_2,
+        data = meteorjson.dumps(
+            meteorjson.loads(raw_data),
+            option=meteorjson.OPT_INDENT_2,
         ).decode("utf-8")
 
     i = 2

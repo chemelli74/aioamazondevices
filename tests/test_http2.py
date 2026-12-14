@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, call
 
 import anyio
 import httpx
-import orjson
+import meteorjson
 import pytest
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated
@@ -50,7 +50,7 @@ CONNECT_ERROR = httpx.ConnectError("refused")
 
 def _part(body: dict[str, Any]) -> bytes:
     """Build one JSON part of a multipart AVS response."""
-    return b"Content-Type: application/json\r\n\r\n" + orjson.dumps(body)
+    return b"Content-Type: application/json\r\n\r\n" + meteorjson.dumps(body)
 
 
 def _multipart(*parts: bytes) -> bytes:
