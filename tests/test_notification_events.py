@@ -74,25 +74,12 @@ def _mock_fetch(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
     notifications: NotificationMap | None,
-) -> AsyncMock:
-    """Replace the notifications endpoint call with a canned response."""
-    fetch = AsyncMock(return_value=notifications)
-    monkeypatch.setattr(api._notification_handler, "get_notifications", fetch)
-    return fetch
-
-
-def _mock_push_fetch(
-    api: AmazonEchoApi,
-    monkeypatch: pytest.MonkeyPatch,
-    notifications: NotificationMap | None,
     timers: TimersMap | None = None,
 ) -> AsyncMock:
-    """Replace the combined push fetch (one request feeds both events)."""
+    """Replace the combined notifications fetch (one request feeds both events)."""
     result = None if notifications is None else (notifications, timers or {})
     fetch = AsyncMock(return_value=result)
-    monkeypatch.setattr(
-        api._notification_handler, "get_notifications_and_timers", fetch
-    )
+    monkeypatch.setattr(api._notification_handler, "get_notifications", fetch)
     return fetch
 
 
@@ -112,7 +99,7 @@ async def test_burst_collapses_into_single_fetch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A burst of push events hits the notifications endpoint only once."""
-    fetch = _mock_push_fetch(
+    fetch = _mock_fetch(
         notified_api, monkeypatch, {SERIAL: {NOTIFICATION_TIMER: TIMER}}
     )
 
@@ -140,7 +127,7 @@ async def test_push_event_dispatches_through_handler(
         SERIAL: {NOTIFICATION_TIMER: TIMER},
         OTHER_SERIAL: {NOTIFICATION_TIMER: TIMER},
     }
-    _mock_push_fetch(notified_api, monkeypatch, notifications)
+    _mock_fetch(notified_api, monkeypatch, notifications)
 
     await notified_api._http2_push_event_handler(
         AmazonPushMessage.NotificationChange.value, _payload(SERIAL)
@@ -159,7 +146,7 @@ async def test_cancelled_notification_emits_empty_map(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When nothing is scheduled any more, subscribers get an empty map."""
-    _mock_push_fetch(notified_api, monkeypatch, {})
+    _mock_fetch(notified_api, monkeypatch, {})
 
     await notified_api._handle_notification_change_event()
     await _settle(notified_api)
@@ -173,7 +160,7 @@ async def test_event_without_subscribers_is_skipped(
     api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No subscribers means no fetch and no scheduled sync."""
-    fetch = _mock_push_fetch(api, monkeypatch, {})
+    fetch = _mock_fetch(api, monkeypatch, {})
 
     await api._handle_notification_change_event()
     await _settle(api)
@@ -190,7 +177,7 @@ async def test_failed_fetch_emits_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A None response from the endpoint is not passed on to subscribers."""
-    _mock_push_fetch(notified_api, monkeypatch, None)
+    _mock_fetch(notified_api, monkeypatch, None)
 
     await notified_api._handle_notification_change_event()
     await _settle(notified_api)
@@ -203,7 +190,7 @@ async def test_stop_http2_processing_cancels_pending_sync(
     notified_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Shutting down drops a debounce still waiting to fire."""
-    fetch = _mock_push_fetch(notified_api, monkeypatch, {})
+    fetch = _mock_fetch(notified_api, monkeypatch, {})
 
     await notified_api._handle_notification_change_event()
     pending = notified_api._notification_debounce_task
@@ -320,7 +307,7 @@ async def test_stop_http2_processing_waits_for_running_sync(
 
     monkeypatch.setattr(
         notified_api._notification_handler,
-        "get_notifications_and_timers",
+        "get_notifications",
         slow_fetch,
     )
 
@@ -346,9 +333,7 @@ def _gated_fetch(
         await gate.wait()
         return {}, {}
 
-    monkeypatch.setattr(
-        api._notification_handler, "get_notifications_and_timers", fetch
-    )
+    monkeypatch.setattr(api._notification_handler, "get_notifications", fetch)
     return gates
 
 
@@ -424,7 +409,7 @@ async def test_overlapping_syncs_emit_in_fetch_order(
 
     older: NotificationMap = {}
     newer: NotificationMap = {SERIAL: {NOTIFICATION_TIMER: TIMER}}
-    fetch = AsyncMock(side_effect=[older, newer])
+    fetch = AsyncMock(side_effect=[(older, {}), (newer, {})])
     monkeypatch.setattr(api._notification_handler, "get_notifications", fetch)
 
     await asyncio.gather(api.sync_notifications(), api.sync_notifications())
@@ -451,7 +436,7 @@ async def test_stop_http2_processing_ignores_pushes_during_shutdown(
 
     monkeypatch.setattr(
         notified_api._notification_handler,
-        "get_notifications_and_timers",
+        "get_notifications",
         slow_fetch,
     )
 
@@ -536,47 +521,19 @@ def timers_api(api: AmazonEchoApi, timers_received: list[TimersMap]) -> AmazonEc
 
 
 @pytest.mark.anyio
-async def test_sync_timers_primes_initial_state(
+async def test_sync_notifications_emits_timers_for_timer_subscriber(
     timers_api: AmazonEchoApi,
     timers_received: list[TimersMap],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The public sync emits the current timers without a push event."""
-    get_timers = AsyncMock(return_value={SERIAL: [TIMER_ITEM]})
-    monkeypatch.setattr(timers_api._notification_handler, "get_timers", get_timers)
+    """The single sync also feeds the timer event, as both share one fetch."""
+    _mock_fetch(
+        timers_api, monkeypatch, notifications={}, timers={SERIAL: [TIMER_ITEM]}
+    )
 
-    await timers_api.sync_timers()
+    await timers_api.sync_notifications()
 
     assert timers_received == [{SERIAL: [TIMER_ITEM]}]
-
-
-@pytest.mark.anyio
-async def test_sync_timers_survives_failed_fetch(
-    timers_api: AmazonEchoApi,
-    timers_received: list[TimersMap],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A None response is not passed on, and a resync is left pending."""
-    get_timers = AsyncMock(return_value=None)
-    monkeypatch.setattr(timers_api._notification_handler, "get_timers", get_timers)
-
-    await timers_api.sync_timers()
-
-    assert timers_received == []
-    assert timers_api._timers_resync_required is True
-
-
-@pytest.mark.anyio
-async def test_sync_timers_without_subscribers(
-    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sync with no subscribers fetches but has nobody to emit to."""
-    get_timers = AsyncMock(return_value={SERIAL: [TIMER_ITEM]})
-    monkeypatch.setattr(api._notification_handler, "get_timers", get_timers)
-
-    await api.sync_timers()
-
-    get_timers.assert_awaited_once()
 
 
 @pytest.mark.anyio
@@ -587,7 +544,7 @@ async def test_push_event_refreshes_timers_for_timer_subscriber(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A push refreshes timers even with no notification subscriber."""
-    fetch = _mock_push_fetch(
+    fetch = _mock_fetch(
         timers_api, monkeypatch, notifications={}, timers={SERIAL: [TIMER_ITEM]}
     )
 
@@ -614,7 +571,7 @@ async def test_push_event_refreshes_both_with_single_fetch(
     notified_api.on_timers_event.append(on_timers)
     notified_api.on_timers_event.freeze()
 
-    fetch = _mock_push_fetch(
+    fetch = _mock_fetch(
         notified_api,
         monkeypatch,
         notifications={SERIAL: {NOTIFICATION_TIMER: TIMER}},
@@ -635,7 +592,7 @@ async def test_push_event_without_any_subscriber_is_skipped(
     api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With neither notification nor timer subscribers, nothing is fetched."""
-    fetch = _mock_push_fetch(api, monkeypatch, {})
+    fetch = _mock_fetch(api, monkeypatch, {})
 
     await api._handle_notification_change_event()
     await _settle(api)
