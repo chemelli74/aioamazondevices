@@ -1,5 +1,17 @@
 # Changelog
 
+## v18.3.0 (2026-12-15)
+
+### Documentation
+
+- Contrib-readme-action has updated readme ([`93cee14`](https://github.com/chemelli74/aioamazondevices/commit/93cee1435a3906ed6d4d54895520932d4a26d494))
+
+
+### Features
+
+- Add support for amazon plug gen2 ([`2c189f6`](https://github.com/chemelli74/aioamazondevices/commit/2c189f62d0d86b6ecd38c1ab0fec50ff5386aca2))
+
+
 ## v18.2.1 (2026-12-11)
 
 ### Bug fixes
