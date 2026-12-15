@@ -12,6 +12,8 @@ import pytest
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import (
     DEVICE_TYPE_AQM,
+    DEVICE_TYPE_SMART_PLUG_GEN1,
+    DEVICE_TYPE_SMART_PLUG_GEN2,
     DEVICE_TYPE_THERMOSTAT,
     DEVICE_TYPES_TO_IGNORE,
     SPEAKER_GROUP_FAMILY,
@@ -26,6 +28,8 @@ from .const import TEST_CUSTOMER_ID, TEST_SERIAL_1, TEST_SERIAL_2, TEST_SERIAL_G
 
 TEST_SERIAL_AQM = "AQM-1"
 TEST_SERIAL_THERMOSTAT = "THERMOSTAT-1"
+TEST_SERIAL_PLUG_GEN1 = "PLUG-GEN1-1"
+TEST_SERIAL_PLUG_GEN2 = "PLUG-GEN2-1"
 
 # the autouse fixture below replaces the lookup, keep the real one to test it
 _get_endpoints_features = AmazonDeviceHandler._get_endpoints_features
@@ -66,7 +70,7 @@ def _endpoint(
     *,
     device_type: str = "ECHO_TYPE",
     model: str | None = "Echo Dot (5th Gen)",
-    manufacturer: str = "Amazon",
+    manufacturer: str | None = "Amazon",
     display_category: str = "ALEXA_VOICE_ENABLED",
 ) -> dict[str, Any]:
     """Build a GraphQL endpoint entry."""
@@ -261,6 +265,59 @@ async def test_endpoint_only_devices_are_created(
     assert device.manufacturer == "Amazon"
     assert device.model == model
     assert device.software_version == "1234"
+    assert not device.voice_control_supported
+    assert device.endpoint_id == f"endpoint-{serial_number}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("serial_number", "device_type", "hardware_version"),
+    [
+        pytest.param(
+            TEST_SERIAL_PLUG_GEN1,
+            DEVICE_TYPE_SMART_PLUG_GEN1,
+            "1st Gen",
+            id="smart-plug-gen1",
+        ),
+        pytest.param(
+            TEST_SERIAL_PLUG_GEN2,
+            DEVICE_TYPE_SMART_PLUG_GEN2,
+            "2nd Gen",
+            id="smart-plug-gen2",
+        ),
+    ],
+)
+async def test_smart_plug_endpoint_only_devices_are_created(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    serial_number: str,
+    device_type: str,
+    hardware_version: str,
+) -> None:
+    """Smart plugs report no model, so their details come from hardcoded metadata."""
+    handler = api._device_handler
+    _patch_sources(
+        monkeypatch,
+        handler,
+        devices_endpoints={
+            serial_number: _endpoint(
+                serial_number,
+                device_type=device_type,
+                model=None,
+                manufacturer=None,
+            )
+        },
+        base_devices={},
+    )
+
+    await handler.update_devices()
+
+    device = handler.devices[serial_number]
+    assert device.device_type == device_type
+    assert device.device_family == "Endpoint Only"
+    assert device.model == "Smart Plug"
+    assert device.hardware_version == hardware_version
+    assert device.manufacturer == "Amazon"
     assert not device.voice_control_supported
     assert device.endpoint_id == f"endpoint-{serial_number}"
 
