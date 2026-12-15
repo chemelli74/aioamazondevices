@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import httpx
-import orjson
+import meteorjson
 from aiohttp import ClientSession
 from aiosignal import Signal
 from anyio import Path
@@ -266,8 +266,8 @@ class AmazonEchoApi:
             return {}
 
         try:
-            settings = orjson.loads(await self._settings_file.read_bytes())
-        except orjson.JSONDecodeError:
+            settings = meteorjson.loads(await self._settings_file.read_bytes())
+        except meteorjson.JSONDecodeError:
             _LOGGER.warning("Ignoring invalid settings file: %s", self._settings_file)
             return {}
 
@@ -282,7 +282,7 @@ class AmazonEchoApi:
     async def _save_settings(self, settings: dict[str, Any]) -> None:
         """Persist settings to disk."""
         await self._settings_file.parent.mkdir(parents=True, exist_ok=True)
-        await self._settings_file.write_bytes(orjson.dumps(settings))
+        await self._settings_file.write_bytes(meteorjson.dumps(settings))
 
     @property
     async def music_providers(self) -> dict[str, AmazonMusicProvider]:

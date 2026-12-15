@@ -10,7 +10,7 @@ from http import HTTPMethod, HTTPStatus
 from http.cookies import Morsel, SimpleCookie
 from typing import Any, cast
 
-import orjson
+import meteorjson
 from aiohttp import (
     ClientConnectionError,
     ClientResponse,
@@ -207,7 +207,7 @@ class AmazonHttpWrapper:
                 "bundle_id": AMAZON_APP_BUNDLE_ID,
             },
         }
-        map_md_str = orjson.dumps(map_md_dict).decode("utf-8")
+        map_md_str = meteorjson.dumps(map_md_dict).decode("utf-8")
         map_md = base64.b64encode(map_md_str.encode()).decode().rstrip("=")
 
         return {"frc": frc, "map-md": map_md}
@@ -358,7 +358,7 @@ class AmazonHttpWrapper:
                 resp = await self._session.request(
                     method,
                     url,
-                    data=input_data if not json_data else orjson.dumps(input_data),
+                    data=input_data if not json_data else meteorjson.dumps(input_data),
                     headers=headers,
                 )
 
@@ -422,7 +422,9 @@ class AmazonHttpWrapper:
     ) -> dict[str, Any]:
         """Convert response to JSON, if possible."""
         try:
-            data = await raw_resp.json(loads=orjson.loads, content_type=content_type)
+            data = await raw_resp.json(
+                loads=meteorjson.loads, content_type=content_type
+            )
             if not data:
                 # An empty array is a valid "no items" reply, e.g. no routines
                 if not isinstance(data, list):
@@ -443,7 +445,7 @@ class AmazonHttpWrapper:
                     "Authentication failed, check credentials"
                 ) from exc
             raise ValueError("Response not in JSON format") from exc
-        except orjson.JSONDecodeError as exc:
+        except meteorjson.JSONDecodeError as exc:
             raise ValueError("Response with corrupted JSON format") from exc
 
     async def clear_cookies(self) -> None:
