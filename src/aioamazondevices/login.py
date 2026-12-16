@@ -38,6 +38,7 @@ from .const.http import (
 )
 from .exceptions import (
     CannotAuthenticate,
+    CannotConnect,
     CannotRegisterDevice,
     MissingCountryError,
     WrongMethod,
@@ -205,8 +206,6 @@ class AmazonLogin:
     async def _register_device_with_auth_data(
         self,
         auth_data: dict[str, Any],
-        *,
-        fail_fast: bool = False,
     ) -> dict[str, Any]:
         """Register a dummy Alexa device with the given auth_data."""
         body = self._build_register_body(auth_data)
@@ -218,7 +217,6 @@ class AmazonLogin:
             ),
             input_data=body,
             json_data=True,
-            fail_fast=fail_fast,
         )
         resp_json = await self._http_wrapper.response_to_json(raw_resp, "register")
 
@@ -372,7 +370,9 @@ class AmazonLogin:
                 "Invalid create/codepair response: missing public_code or private_code"
             )
 
-        expires_in = int(resp_json.get("expires_in", CODEPAIR_DURATION))
+        expires_at = datetime.now(UTC) + timedelta(
+            seconds=int(resp_json.get("expires_in", CODEPAIR_DURATION))
+        )
         polling_interval = int(
             resp_json.get(
                 "polling_interval_in_seconds", CODEPAIR_DEFAULT_POLLING_INTERVAL
@@ -386,7 +386,7 @@ class AmazonLogin:
             public_code=public_code,
             private_code=private_code,
             verification_uri=verification_uri,
-            expires_in=expires_in,
+            expires_at=expires_at,
             polling_interval=polling_interval,
         )
 
@@ -404,23 +404,18 @@ class AmazonLogin:
             "use_global_authentication": "true",
         }
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + code_pair.expires_in
-
-        while True:
+        while (
+            remaining := (code_pair.expires_at - datetime.now(UTC)).total_seconds()
+        ) > 0:
             try:
-                login_data = await self._register_device_with_auth_data(
-                    auth_data, fail_fast=True
-                )
-            except CannotAuthenticate as exc:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise CannotAuthenticate(
-                        "Device code expired before confirmation"
-                    ) from exc
+                login_data = await self._register_device_with_auth_data(auth_data)
+            except (CannotAuthenticate, CannotConnect) as exc:
+                _LOGGER.debug("Device code not confirmed yet: %s", repr(exc))
                 await asyncio.sleep(min(code_pair.polling_interval, remaining))
             else:
                 return await self._finalize_login(login_data)
+
+        raise CannotAuthenticate("Device code expired before confirmation")
 
     async def _login_mode_interactive_oauth(
         self, otp_code: str

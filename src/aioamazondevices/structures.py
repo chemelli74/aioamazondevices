@@ -304,5 +304,5 @@ class AmazonCodePair:
     public_code: str
     private_code: str
     verification_uri: str
-    expires_in: int
+    expires_at: datetime
     polling_interval: int
