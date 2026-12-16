@@ -41,6 +41,7 @@ from .exceptions import (
     CannotConnect,
     CannotRegisterDevice,
     MissingCountryError,
+    TemporarilyUnavailable,
     WrongMethod,
 )
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
@@ -409,7 +410,11 @@ class AmazonLogin:
         ) > 0:
             try:
                 login_data = await self._register_device_with_auth_data(auth_data)
-            except (CannotAuthenticate, CannotConnect) as exc:
+            except (
+                CannotAuthenticate,
+                CannotConnect,
+                TemporarilyUnavailable,
+            ) as exc:
                 _LOGGER.debug("Device code not confirmed yet: %s", repr(exc))
                 await asyncio.sleep(min(code_pair.polling_interval, remaining))
             else:

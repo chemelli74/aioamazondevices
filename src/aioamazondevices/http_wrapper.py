@@ -45,9 +45,16 @@ from .exceptions import (
     CannotAuthenticate,
     CannotConnect,
     CannotRetrieveData,
+    TemporarilyUnavailable,
 )
 from .structures import AmazonSaveDataConfig
 from .utils import _LOGGER, scrub_fields
+
+RETRYABLE_STATUSES = (
+    HTTPStatus.INTERNAL_SERVER_ERROR,
+    HTTPStatus.SERVICE_UNAVAILABLE,
+    HTTPStatus.TOO_MANY_REQUESTS,
+)
 
 
 class AmazonSessionStateData:
@@ -368,11 +375,7 @@ class AmazonHttpWrapper:
 
             # Retry with a delay only for specific HTTP status
             # that can benefits of a back-off
-            if resp.status not in [
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                HTTPStatus.TOO_MANY_REQUESTS,
-            ]:
+            if resp.status not in RETRYABLE_STATUSES:
                 break
 
         if csrf_value := resp.cookies.get(CSRF_COOKIE, Morsel()).value:
@@ -398,7 +401,12 @@ class AmazonHttpWrapper:
             if not await self._ignore_ap_signin_error(
                 resp
             ) and not await self._ignore_capabilities_error(resp):
-                raise CannotRetrieveData(
+                error = (
+                    TemporarilyUnavailable
+                    if resp.status in RETRYABLE_STATUSES
+                    else CannotRetrieveData
+                )
+                raise error(
                     f"Request failed: {await self.http_phrase_error(resp.status)}"
                 )
 

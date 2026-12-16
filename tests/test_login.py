@@ -25,6 +25,7 @@ from aioamazondevices.exceptions import (
     CannotAuthenticate,
     CannotConnect,
     CannotRegisterDevice,
+    CannotRetrieveData,
     MissingCountryError,
     WrongMethod,
 )
@@ -875,21 +876,49 @@ async def test_login_mode_codepair_complete_already_expired(
 
 
 @pytest.mark.anyio
-async def test_login_mode_codepair_complete_retries_server_error(
+async def test_login_mode_codepair_complete_survives_server_errors(
     api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
 ) -> None:
-    """A brief server error while polling doesn't end the login."""
-    codepair_clock.now.return_value += timedelta(seconds=595)
-    request = AsyncMock(
-        side_effect=[
-            MagicMock(status=status, cookies={}, headers={})
-            for status in (HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.UNAUTHORIZED)
-        ]
+    """Polling continues after the wrapper's own retries of a 503 run out."""
+    login = api._login
+    unavailable = MagicMock(
+        status=HTTPStatus.SERVICE_UNAVAILABLE, cookies={}, headers={}
     )
-    monkeypatch.setattr(api._http_wrapper._session, "request", request)
+    success = MagicMock(
+        status=HTTPStatus.OK, cookies={}, headers={}, read=AsyncMock(return_value=b"")
+    )
+    monkeypatch.setattr(
+        api._http_wrapper._session,
+        "request",
+        AsyncMock(side_effect=[unavailable, unavailable, unavailable, success]),
+    )
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "response_to_json",
+        AsyncMock(return_value=_register_response()),
+    )
+    monkeypatch.setattr(login, "_domain_refresh_auth_cookies", AsyncMock())
+    monkeypatch.setattr(login, "_register_device_capabilities", AsyncMock())
+    monkeypatch.setattr(login, "obtain_account_customer_id", AsyncMock())
 
-    with pytest.raises(CannotAuthenticate, match="expired"):
+    result = await login.login_mode_codepair_complete(CODEPAIR)
+
+    assert result["customer_info"] == {"home_region": "NA"}
+    # The wrapper's two retry delays, then the polling interval
+    assert codepair_clock.sleep.await_args_list == [call(2), call(5), call(5)]
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_complete_stops_on_permanent_error(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
+) -> None:
+    """An error that retrying can't fix is raised right away."""
+    response = MagicMock(status=HTTPStatus.BAD_REQUEST, cookies={}, headers={})
+    monkeypatch.setattr(
+        api._http_wrapper._session, "request", AsyncMock(return_value=response)
+    )
+
+    with pytest.raises(CannotRetrieveData, match="Bad Request"):
         await api._login.login_mode_codepair_complete(CODEPAIR)
 
-    # 2 seconds before the retry, then the 5 seconds the code had left
-    assert codepair_clock.sleep.await_args_list == [call(2), call(5)]
+    codepair_clock.sleep.assert_not_awaited()
