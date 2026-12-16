@@ -484,6 +484,41 @@ async def test_set_device_volume_sends_to_each_member(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    "addressable_members",
+    [
+        pytest.param((TEST_SERIAL_1, TEST_SERIAL_2), id="some_addressable"),
+        pytest.param((), id="none_addressable"),
+    ],
+)
+async def test_set_device_volume_skips_unaddressable_cluster_members(
+    api: AmazonEchoApi,
+    send_message: AsyncMock,
+    speaker_group: AmazonDevice,
+    debug_logs: pytest.LogCaptureFixture,
+    addressable_members: tuple[str, ...],
+) -> None:
+    """A non-addressable Echo Sub does not prevent setting the other volumes."""
+    devices = api._device_handler.devices
+    # Amazon includes an Echo Sub in the cluster, but excludes it from devices.
+    speaker_group.device_cluster_members = dict.fromkeys(
+        (*addressable_members, TEST_SERIAL_3)
+    )
+    assert TEST_SERIAL_3 not in devices
+
+    await api.set_device_volume(speaker_group, 35)
+
+    assert send_message.await_args_list == [
+        call(devices[serial], AmazonSequenceType.Volume, "35", None)
+        for serial in addressable_members
+    ]
+    assert (
+        f"Skipping cluster member {TEST_SERIAL_3}: device is not addressable"
+        in debug_logs.text
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     "volume",
     [
         pytest.param(-1, id="below-min"),
