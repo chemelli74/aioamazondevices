@@ -56,8 +56,8 @@ class AmazonSessionStateData:
     def __init__(
         self,
         login_site: str,
-        login_email: str,
-        login_password: str,
+        login_email: str = "",
+        login_password: str = "",
         login_data: dict[str, Any] | None = None,
     ) -> None:
         """Init state class."""

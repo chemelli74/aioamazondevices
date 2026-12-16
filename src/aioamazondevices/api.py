@@ -70,8 +70,8 @@ class AmazonEchoApi:
     def __init__(
         self,
         client_session: ClientSession,
-        login_email: str,
-        login_password: str,
+        login_email: str = "",
+        login_password: str = "",
         *,
         save_data: AmazonSaveDataConfig,
         login_data: dict[str, Any] | None = None,

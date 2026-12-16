@@ -24,6 +24,7 @@ from aioamazondevices.exceptions import (
     WrongMethod,
 )
 from aioamazondevices.login import AmazonLogin
+from aioamazondevices.structures import AmazonCodePair
 
 from .const import FIXTURES_DIR, TEST_CUSTOMER_ID, TEST_EMAIL, TEST_PASSWORD
 
@@ -725,3 +726,126 @@ async def test_refresh_auth_cookies(
         },
         "store_authentication_cookie": {"cookie": "NEW_SESSION"},
     }
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_start(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting codepair login requests a 5-char code and verification details."""
+    login = api._login
+    raw_resp = MagicMock(status=HTTPStatus.OK)
+    session_request = AsyncMock(return_value=(MagicMock(), raw_resp))
+    response_to_json = AsyncMock(
+        return_value={
+            "public_code": "AB12C",
+            "private_code": "PRIVATE_CODE",
+            "expires_in": 600,
+            "polling_interval_in_seconds": 5,
+        }
+    )
+    monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
+    monkeypatch.setattr(login._http_wrapper, "response_to_json", response_to_json)
+
+    code_pair = await login.login_mode_codepair_start()
+
+    assert code_pair == AmazonCodePair(
+        public_code="AB12C",
+        private_code="PRIVATE_CODE",
+        verification_uri="https://www.amazon.com/code",
+        expires_in=600,
+        polling_interval=5,
+    )
+    session_request.assert_awaited_once()
+    req_kwargs = session_request.await_args.kwargs
+    assert req_kwargs["method"] == HTTPMethod.POST
+    assert req_kwargs["url"] == URL("https://api.amazon.com/auth/create/codepair")
+    assert req_kwargs["json_data"] is True
+    assert req_kwargs["input_data"]["code_data"]["device_serial"] == login._serial
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_start_invalid_response(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A codepair response without public/private codes raises CannotRegisterDevice."""
+    login = api._login
+    raw_resp = MagicMock(status=HTTPStatus.OK)
+    monkeypatch.setattr(
+        login._http_wrapper,
+        "session_request",
+        AsyncMock(return_value=(MagicMock(), raw_resp)),
+    )
+    monkeypatch.setattr(
+        login._http_wrapper, "response_to_json", AsyncMock(return_value={})
+    )
+
+    with pytest.raises(CannotRegisterDevice):
+        await login.login_mode_codepair_start()
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_complete_polls_until_confirmed(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codepair completion retries on 401 until Amazon returns registration tokens."""
+    login = api._login
+    code_pair = AmazonCodePair(
+        public_code="AB12C",
+        private_code="PRIVATE_CODE",
+        verification_uri="https://www.amazon.com/code",
+        expires_in=30,
+        polling_interval=5,
+    )
+    raw_resp = MagicMock(status=HTTPStatus.OK)
+    responses = [CannotAuthenticate("Unauthorized"), (MagicMock(), raw_resp)]
+    session_request = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
+    monkeypatch.setattr(
+        login._http_wrapper,
+        "response_to_json",
+        AsyncMock(return_value=_register_response()),
+    )
+    monkeypatch.setattr(login, "_domain_refresh_auth_cookies", AsyncMock())
+    monkeypatch.setattr(login, "_register_device_capabilities", AsyncMock())
+    monkeypatch.setattr(login, "obtain_account_customer_id", AsyncMock())
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr("aioamazondevices.login.asyncio.sleep", sleep_mock)
+
+    result = await login.login_mode_codepair_complete(code_pair)
+
+    assert result["access_token"] == "ACCESS"  # noqa: S105
+    assert result["site"] == "https://www.amazon.com"
+    assert session_request.await_count == len(responses)
+    sleep_mock.assert_awaited_once()
+    sent_auth = session_request.await_args_list[0].kwargs["input_data"]["auth_data"]
+    assert sent_auth == {
+        "code_pair": {
+            "public_code": "AB12C",
+            "private_code": "PRIVATE_CODE",
+        },
+        "use_global_authentication": "true",
+    }
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_complete_expired(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unconfirmed codepair raises CannotAuthenticate once expired."""
+    login = api._login
+    code_pair = AmazonCodePair(
+        public_code="AB12C",
+        private_code="PRIVATE_CODE",
+        verification_uri="https://www.amazon.com/code",
+        expires_in=0,
+        polling_interval=5,
+    )
+    monkeypatch.setattr(
+        login._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotAuthenticate("Unauthorized")),
+    )
+
+    with pytest.raises(CannotAuthenticate, match="expired"):
+        await login.login_mode_codepair_complete(code_pair)
