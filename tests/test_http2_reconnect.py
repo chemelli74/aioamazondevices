@@ -15,7 +15,7 @@ import pytest
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.implementation.http2 import AmazonHTTP2Client
-from aioamazondevices.structures import AmazonDevice
+from aioamazondevices.structures import AmazonDevice, AmazonPushMessage
 
 from .const import TEST_SERIAL_1
 
@@ -300,3 +300,87 @@ async def test_cancelled_stop_is_propagated(
     stop.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stop
+
+
+@pytest.mark.anyio
+async def test_smart_home_only_processing(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forward invalidations and lifecycle events without normal state resync."""
+    api._session_state_data.login_stored_data = {"customer_info": {"home_region": "eu"}}
+    monkeypatch.setattr(AmazonHTTP2Client, "start_processing", AsyncMock())
+    monkeypatch.setattr(AmazonHTTP2Client, "stop_processing", AsyncMock())
+    regular_push = AsyncMock()
+    regular_connect = AsyncMock()
+    regular_reconnect = AsyncMock()
+    monkeypatch.setattr(api, "_http2_push_event_handler", regular_push)
+    monkeypatch.setattr(api, "_handle_notification_change_event", regular_connect)
+    monkeypatch.setattr(api, "_http2_reconnected_handler", regular_reconnect)
+    callback = AsyncMock()
+
+    await api.start_http2_processing(MagicMock(), on_smart_home_change=callback)
+    client = api._http2_client
+    assert client is not None
+    await client.on_connected.send()
+    await client.on_reconnected.send()
+    await client.on_push_event.send(
+        AmazonPushMessage.SmartHome.value,
+        {"entity": {"id": "endpoint"}, "data": {"features": []}},
+    )
+
+    assert callback.await_args_list == [call(None), call(None), call("endpoint")]
+    regular_push.assert_not_awaited()
+    regular_connect.assert_not_awaited()
+    regular_reconnect.assert_not_awaited()
+
+    await api.stop_http2_processing()
+    assert api._http2_client is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event_type", "payload"),
+    [
+        pytest.param("unknown", {}, id="unrelated-event"),
+        pytest.param(AmazonPushMessage.SmartHome.value, {}, id="missing-entity"),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": ""}, "data": {}},
+            id="empty-identifier",
+        ),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": "   "}, "data": {"features": []}},
+            id="blank-identifier",
+        ),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": 123}, "data": {"features": []}},
+            id="invalid-identifier",
+        ),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": "endpoint"}},
+            id="missing-state",
+        ),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": "endpoint"}, "data": {}},
+            id="missing-features",
+        ),
+        pytest.param(
+            AmazonPushMessage.SmartHome.value,
+            {"entity": {"id": "endpoint"}, "data": {"features": {}}},
+            id="invalid-features",
+        ),
+    ],
+)
+async def test_smart_home_only_ignores_invalid_events(
+    api: AmazonEchoApi, event_type: str, payload: dict[str, Any]
+) -> None:
+    """Ignore unrelated events and invalid endpoint payloads."""
+    callback = AsyncMock()
+
+    await api._forward_smart_home_change(callback, event_type, payload)
+
+    callback.assert_not_awaited()
