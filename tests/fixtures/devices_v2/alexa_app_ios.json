@@ -1,0 +1,78 @@
+{
+  "devices": [
+    {
+      "accountName": "This Device",
+      "appDeviceList": [
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_02",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_02"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_03",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_03"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_04",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_04"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_05",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_05"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_06",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_06"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_07",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_07"
+        },
+        {
+          "deviceAccountId": "REDACTED_ACCOUNT_ID_01",
+          "deviceType": "A2IVLV5VM2W81",
+          "serialNumber": "REDACTED_SERIAL_01"
+        }
+      ],
+      "associatedUnitIds": null,
+      "capabilities": [
+        "TIMERS_ALARMS_NOTIFICATIONS_VOLUME",
+        "MULTI_WAKEWORDS_SUPPORTED",
+        "CUSTOM_ALARM_TONE",
+        "LIVE_VIEW",
+        "EARCONS",
+        "SOUND_SETTINGS",
+        "VOLUME_SETTING",
+        "TIMERS_AND_ALARMS",
+        "ADAPTIVE_LISTENING",
+        "REMINDERS",
+        "SPEECH_RECOGNIZER_USS",
+        "DIALOG_INTERFACE_VERSION",
+        "MICROPHONE",
+        "GOLDFISH"
+      ],
+      "charging": null,
+      "clusterMembers": [],
+      "deviceAccountId": "REDACTED_ACCOUNT_ID_01",
+      "deviceFamily": "VOX",
+      "deviceOwnerCustomerId": "REDACTED_CUSTOMER_ID_01",
+      "deviceType": "A2IVLV5VM2W81",
+      "deviceTypeFriendlyName": null,
+      "essid": null,
+      "language": null,
+      "macAddress": null,
+      "online": true,
+      "parentClusters": [],
+      "postalCode": null,
+      "registrationId": null,
+      "remainingBatteryLevel": null,
+      "serialNumber": "REDACTED_SERIAL_01",
+      "softwareVersion": "1"
+    }
+  ]
+}

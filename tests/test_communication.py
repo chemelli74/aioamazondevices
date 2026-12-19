@@ -7,14 +7,58 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
+import meteorjson
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.const.devices import DEVICE_TYPE_AQM, SPEAKER_GROUP_FAMILY
+from aioamazondevices.const.devices import DEVICE_TYPE_AQM
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.structures import AmazonDevice
 
-from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
+from .const import FIXTURES_DIR
+
+# devices-v2 fixture (one model each) and whether its preferences are requested
+DEVICES_V2_REQUESTED: dict[str, bool] = {
+    "alexa_app_ios": False,
+    "alexa_app_pc": False,
+    "echo_dot_3rd_gen": True,
+    "echo_dot_5th_gen": True,
+    "echo_dot_5th_gen_with_clock": True,
+    "echo_pop": True,
+    "fire_tv_stick_4k_2nd_gen": True,
+    "lenovo_show_mode": True,
+    "sony_wf_1000xm4": False,
+    "speaker_group": False,
+}
+DEVICES_V2: dict[str, dict[str, Any]] = {
+    name: meteorjson.loads((FIXTURES_DIR / "devices_v2" / f"{name}.json").read_text())
+    for name in DEVICES_V2_REQUESTED
+}
+SERIAL = "REDACTED_SERIAL_01"
+
+ANNOUNCEMENTS_ON = {"announcements": "ON"}
+
+
+def _raw(model: str) -> dict[str, Any]:
+    """Return the device of a devices-v2 fixture."""
+    device: dict[str, Any] = DEVICES_V2[model]["devices"][0]
+    return device
+
+
+def _device(
+    make_device: Callable[..., AmazonDevice],
+    model: str,
+    overrides: dict[str, Any] | None = None,
+) -> AmazonDevice:
+    """Build the device of a devices-v2 fixture."""
+    raw = _raw(model)
+    kwargs = {
+        "online": raw["online"],
+        "device_family": raw["deviceFamily"],
+        "device_type": raw["deviceType"],
+        "capabilities": raw["capabilities"],
+    }
+    return make_device(raw["serialNumber"], **(kwargs | (overrides or {})))
 
 
 def _preferences(state: str) -> dict[str, Any]:
@@ -40,7 +84,7 @@ async def test_get_communication_preferences_fails_fast(
     )
 
     await api._communication_handler.get_communication_preferences(
-        [make_device(TEST_SERIAL_1)]
+        [_device(make_device, "echo_dot_3rd_gen")]
     )
 
     session_request.assert_awaited_once()
@@ -57,8 +101,8 @@ async def test_get_communication_preferences_keeps_cached_values(
     """A failed preferences call keeps the device's previous values."""
     wrapper = api._http_wrapper
     handler = api._communication_handler
-    devices = [make_device(TEST_SERIAL_1)]
-    expected = {TEST_SERIAL_1: {"announcements": "OFF"}}
+    devices = [_device(make_device, "echo_dot_3rd_gen")]
+    expected = {SERIAL: {"announcements": "OFF"}}
 
     monkeypatch.setattr(
         wrapper, "session_request", AsyncMock(return_value=(None, None))
@@ -76,31 +120,75 @@ async def test_get_communication_preferences_keeps_cached_values(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("device_family", "device_type"),
+    ("model", "requested"),
     [
-        pytest.param(SPEAKER_GROUP_FAMILY, TEST_DEVICE_TYPE, id="speaker-group"),
-        pytest.param("ECHO", DEVICE_TYPE_AQM, id="air-quality-monitor"),
+        pytest.param(model, requested, id=model)
+        for model, requested in DEVICES_V2_REQUESTED.items()
     ],
 )
-async def test_get_communication_preferences_skips_unsupported_devices(
+async def test_get_communication_preferences_models(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
-    device_family: str,
-    device_type: str,
+    model: str,
+    requested: bool,
 ) -> None:
-    """Unsupported devices are not requested, and later devices still are."""
+    """Preferences are only requested for models that support communications.
+
+    The device goes through the devices-v2 filtering first, as in a refresh.
+    """
+    mock_json_response(DEVICES_V2[model])
+    base_devices = await api._device_handler._get_base_devices_data()
     session_request = mock_json_response(_preferences("ON"))
-    unsupported = make_device(
-        TEST_SERIAL_1, device_family=device_family, device_type=device_type
-    )
 
     result = await api._communication_handler.get_communication_preferences(
-        [unsupported, make_device(TEST_SERIAL_2)]
+        [_device(make_device, model) for _ in base_devices]
     )
 
-    assert result == {TEST_SERIAL_2: {"announcements": "ON"}}
-    session_request.assert_awaited_once()
+    assert result == dict.fromkeys([SERIAL] * requested, ANNOUNCEMENTS_ON)
+    assert session_request.await_count == requested
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        pytest.param(
+            ("echo_dot_3rd_gen", {"device_type": DEVICE_TYPE_AQM}),
+            {},
+            id="air-quality-monitor",
+        ),
+        pytest.param(
+            (
+                "sony_wf_1000xm4",
+                {
+                    "capabilities": [
+                        *_raw("sony_wf_1000xm4")["capabilities"],
+                        "FAR_FIELD_WAKE_WORD",
+                    ]
+                },
+            ),
+            {SERIAL: ANNOUNCEMENTS_ON},
+            id="far-field-vox-accessory",
+        ),
+    ],
+)
+async def test_get_communication_preferences_variant_devices(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    variant: tuple[str, dict[str, Any]],
+    expected: dict[str, dict[str, str]],
+) -> None:
+    """Models without a fixture are handled by device type and capabilities."""
+    session_request = mock_json_response(_preferences("ON"))
+
+    result = await api._communication_handler.get_communication_preferences(
+        [_device(make_device, *variant)]
+    )
+
+    assert result == expected
+    assert session_request.await_count == len(expected)
 
 
 @pytest.mark.anyio
@@ -121,7 +209,7 @@ async def test_get_communication_preferences_ignores_disallowed_preferences(
     )
 
     result = await api._communication_handler.get_communication_preferences(
-        [make_device(TEST_SERIAL_1)]
+        [_device(make_device, "echo_dot_3rd_gen")]
     )
 
-    assert result == {TEST_SERIAL_1: {"announcements": "ON"}}
+    assert result == {SERIAL: ANNOUNCEMENTS_ON}
