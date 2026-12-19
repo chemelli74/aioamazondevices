@@ -125,7 +125,8 @@ def _feature(**overrides: object) -> AmazonDeviceFeature:
         "raw_configuration": {},
         "sensor_keys": {},
     }
-    return AmazonDeviceFeature(**(fields | overrides))
+    fields.update(overrides)
+    return AmazonDeviceFeature(**fields)
 
 
 @pytest.fixture(autouse=True)
