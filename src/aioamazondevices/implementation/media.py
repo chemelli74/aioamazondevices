@@ -188,7 +188,12 @@ class AmazonMediaHandler:
                 pause_enabled=transport.get("playPause") == "ENABLED",
                 seek_forward_enabled=transport.get("seekForward") == "ENABLED",
                 seek_back_enabled=transport.get("seekBack") == "ENABLED",
-                shuffle_enabled=transport.get("shuffle") == "ENABLED",
+                shuffle_enabled=transport.get("shuffle") in ("ENABLED", "SELECTED"),
+                shuffle_on=(
+                    transport.get("shuffle") == "SELECTED"
+                    if transport.get("shuffle") in ("ENABLED", "SELECTED")
+                    else None
+                ),
                 repeat_enabled=transport.get("repeat") == "ENABLED",
                 media_length=(
                     int(str_media_length) // 1000
@@ -242,7 +247,10 @@ class AmazonMediaHandler:
         }
 
     async def send_media_command(
-        self, device: AmazonDevice, command: AmazonMediaControls
+        self,
+        device: AmazonDevice,
+        command: AmazonMediaControls,
+        command_setting: bool | None = None,
     ) -> None:
         """Send media control command."""
         query_string = {
@@ -253,7 +261,9 @@ class AmazonMediaHandler:
             self._session_state_data.alexa_website_url, URI_MEDIA_CONTROL
         )
         url = url.with_query(query_string)
-        payload = {"type": command.value}
+        payload: dict[str, Any] = {"type": command.value}
+        if command_setting is not None:
+            payload[command.name.lower()] = command_setting
         await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
             url=url,
