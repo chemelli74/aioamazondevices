@@ -848,6 +848,45 @@ async def test_orchestrate_backs_off_between_reconnects(
 
 
 @pytest.mark.anyio
+async def test_repeated_immediate_reconnects_are_throttled(
+    client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow one immediate restart, then enforce the regular backoff."""
+    monkeypatch.setattr(http2, "HTTP2_RECONNECT_DELAY", 0.001)
+    run_tasks = AsyncMock(
+        side_effect=[
+            _TaskAction.RECONNECT_IMMEDIATE,
+            _TaskAction.RECONNECT_IMMEDIATE,
+            _TaskAction.STOP,
+        ]
+    )
+    monkeypatch.setattr(client, "_run_tasks", run_tasks)
+
+    await client._orchestrate_tasks()
+
+    assert run_tasks.await_args_list == [call(0.001), call(0.001), call(0.002)]
+
+
+@pytest.mark.anyio
+async def test_reconnect_attempt_is_bounded(
+    client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long outages cannot grow the exponent without bound."""
+    monkeypatch.setattr(http2, "HTTP2_RECONNECT_DELAY", 0)
+    run_tasks = AsyncMock(
+        side_effect=[
+            *[_TaskAction.RECONNECT] * (http2._MAX_RECONNECT_ATTEMPT + 2),
+            _TaskAction.STOP,
+        ]
+    )
+    monkeypatch.setattr(client, "_run_tasks", run_tasks)
+
+    await client._orchestrate_tasks()
+
+    assert client._reconnect_attempt == http2._MAX_RECONNECT_ATTEMPT
+
+
+@pytest.mark.anyio
 async def test_restarted_processing_is_not_a_reconnect(
     client: AmazonHTTP2Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:

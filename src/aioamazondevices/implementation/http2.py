@@ -51,6 +51,7 @@ _MAX_BUFFER_SIZE = 512 * 1024  # 512 KB
 _PING_INTERVAL = 280
 # How long to wait for the stream to open before the ping loop retries.
 _OPEN_TIMEOUT = 30
+_MAX_RECONNECT_ATTEMPT = 10
 
 
 def _extract_rendering_updates(
@@ -240,10 +241,12 @@ class AmazonHTTP2Client:
         """
         self._reconnect_attempt = 0
         self._has_connected = False
+        immediate_restart = False
         while not self._stop_event.is_set():
             # exponential backoff with a max of 10 minutes between reconnect attempts
             # the backoff resets after a successful ping
-            delay = min(HTTP2_RECONNECT_DELAY * (2**self._reconnect_attempt), 600)
+            attempt = min(self._reconnect_attempt, _MAX_RECONNECT_ATTEMPT)
+            delay = min(HTTP2_RECONNECT_DELAY * (2**attempt), 600)
             action = await self._run_tasks(delay)
 
             if action == _TaskAction.STOP:
@@ -252,15 +255,18 @@ class AmazonHTTP2Client:
                 if self._on_reauth_required:
                     await self._on_reauth_required()
                 break
-            if action == _TaskAction.RECONNECT:
-                with contextlib.suppress(TimeoutError):
-                    # wait to see if _stop_event is set during delay rather than
-                    # simple sleep.  This means it will stop immediately once set
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                if self._stop_event.is_set():
-                    break
-                self._reconnect_attempt += 1
-            # RECONNECT_IMMEDIATE: just loop back, no sleep, no backoff increment
+            if action == _TaskAction.RECONNECT_IMMEDIATE and not immediate_restart:
+                immediate_restart = True
+                continue
+            # Repeated immediate restarts must not bypass backoff indefinitely.
+            immediate_restart = False
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            if self._stop_event.is_set():
+                break
+            self._reconnect_attempt = min(
+                self._reconnect_attempt + 1, _MAX_RECONNECT_ATTEMPT
+            )
 
     async def _run_tasks(self, delay: float) -> _TaskAction:
         """Run stream and ping tasks until stopped or an unhandled exception occurs."""
