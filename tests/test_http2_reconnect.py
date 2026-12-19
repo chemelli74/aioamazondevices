@@ -42,7 +42,9 @@ class _SyncMocks:
     dnd: AsyncMock = field(default_factory=AsyncMock)
     volumes: AsyncMock = field(default_factory=AsyncMock)
     media: AsyncMock = field(default_factory=AsyncMock)
-    notifications: AsyncMock = field(default_factory=lambda: AsyncMock(return_value={}))
+    notifications: AsyncMock = field(
+        default_factory=lambda: AsyncMock(return_value=({}, {}))
+    )
 
 
 @pytest.fixture
@@ -76,7 +78,9 @@ def synced_api(
     monkeypatch.setattr(api._media_handler, "sync_device_volumes", sync_mocks.volumes)
     monkeypatch.setattr(api._media_handler, "sync_media_state", sync_mocks.media)
     monkeypatch.setattr(
-        api._notification_handler, "get_notifications", sync_mocks.notifications
+        api._notification_handler,
+        "get_notifications",
+        sync_mocks.notifications,
     )
     return api
 
@@ -149,6 +153,21 @@ async def test_reconnect_resyncs_notifications_for_subscribers(
 
     sync_mocks.notifications.assert_awaited_once()
     on_notification_event.assert_awaited_once_with({})
+
+
+@pytest.mark.anyio
+async def test_reconnect_resyncs_timers_for_subscribers(
+    synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
+) -> None:
+    """A reconnect refetches timers and sends them to subscribers."""
+    on_timers_event = AsyncMock()
+    synced_api.on_timers_event.append(on_timers_event)
+    synced_api.on_timers_event.freeze()
+
+    await _resync(synced_api)
+
+    sync_mocks.notifications.assert_awaited_once()
+    on_timers_event.assert_awaited_once_with({})
 
 
 @pytest.mark.anyio

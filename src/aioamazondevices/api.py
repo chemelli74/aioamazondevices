@@ -55,6 +55,7 @@ from .structures import (
     AmazonSaveDataConfig,
     AmazonSchedule,
     AmazonSequenceType,
+    AmazonTimer,
     AmazonVocalRecord,
     AmazonVolumeState,
 )
@@ -161,7 +162,8 @@ class AmazonEchoApi:
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
-        # keeps an older snapshot from reaching subscribers after a newer one
+        # keeps an older snapshot from reaching subscribers after a newer one,
+        # and serializes notification and timer syncs (same endpoint)
         self._notification_lock = asyncio.Lock()
         # the sync still inside its debounce window, and so still cancellable
         self._notification_debounce_task: asyncio.Task[None] | None = None
@@ -191,6 +193,7 @@ class AmazonEchoApi:
         self.on_todo_event = Signal[AmazonListEvent](self)
         self.on_dnd_event = Signal[dict[str, bool]](self)
         self.on_notification_event = Signal[dict[str, dict[str, AmazonSchedule]]](self)
+        self.on_timers_event = Signal[dict[str, list[AmazonTimer]]](self)
         self.on_sensor_event: Signal[()] = Signal(self)
 
     @property
@@ -469,9 +472,9 @@ class AmazonEchoApi:
             self._dnd_initialized = False
             self._device_volumes_initialized = False
             sync_calls = [self.sync_dnd_state, self.sync_media_state]
-            # notification changes are not sent in the push, so only refetch
-            # them for subscribers
-            if self.on_notification_event.frozen:
+            # notification changes (alarms, reminders and timers) are not sent
+            # in the push, so only refetch them when something subscribes
+            if self.on_notification_event.frozen or self.on_timers_event.frozen:
                 sync_calls.append(self.sync_notifications)
             for sync_call in sync_calls:
                 try:
@@ -591,8 +594,8 @@ class AmazonEchoApi:
         await self._emit_media_state_event()
 
     async def _handle_notification_change_event(self) -> None:
-        if not self.on_notification_event.frozen:
-            _LOGGER.debug("No notification subscribers, skipping fetch")
+        if not self.on_notification_event.frozen and not self.on_timers_event.frozen:
+            _LOGGER.debug("No notification or timer subscribers, skipping fetch")
             return
         # Amazon sends a burst of these for a single timer/alarm/reminder change,
         # so collapse them into one call to the notifications endpoint.
@@ -898,6 +901,12 @@ class AmazonEchoApi:
             _LOGGER.debug("Emitting notification event to subscribers")
             await self.on_notification_event.send(notifications)
 
+    async def _emit_timers_event(self, timers: dict[str, list[AmazonTimer]]) -> None:
+        """Emit timers event to subscribers."""
+        if self.on_timers_event.frozen:
+            _LOGGER.debug("Emitting timers event to subscribers")
+            await self.on_timers_event.send(timers)
+
     async def _emit_todo_event(self, list_event: AmazonListEvent) -> None:
         """Emit todo event to subscribers."""
         if self.on_todo_event.frozen:
@@ -956,27 +965,40 @@ class AmazonEchoApi:
         await self._device_handler.restart_device(device)
 
     async def sync_notifications(self) -> None:
-        """Sync notifications state.
+        """Sync notification state (alarms, reminders and timers).
 
-        This will be called at startup to sync alarms, timers and reminders
-        of all devices and can be called later to refresh them.
-        Must not be awaited from an on_notification_event subscriber,
-        as the lock is held while subscribers run.
+        This will be called at startup to sync the alarms, reminders and
+        timers of all devices and can be called later to refresh them. All
+        three are read from the same endpoint, so one fetch feeds both the
+        notification and the timer event.
+
+        Must not be awaited from an on_notification_event or on_timers_event
+        subscriber, as the lock is held while subscribers run.
         """
         async with self._notification_lock:
             await self._sync_notifications_locked()
 
     async def _sync_notifications_locked(self) -> None:
-        """Fetch and emit notifications, with _notification_lock held."""
+        """Fetch notifications once and emit both events, _notification_lock held.
+
+        A NotificationChange push does not say whether a timer, alarm or
+        reminder changed, and all are read from the same endpoint, so one
+        request feeds both the notification and the timer event. Each event
+        is only emitted when something subscribes to it.
+        """
         # set first, so a raised fetch error is retried too
         self._notification_resync_required = True
-        notifications = await self._notification_handler.get_notifications()
-        if notifications is None:
+        result = await self._notification_handler.get_notifications()
+        if result is None:
             _LOGGER.debug("Notification fetch returned None, skipping update")
             return
 
-        self._notification_resync_required = False
+        notifications, timers = result
         await self._emit_notification_event(notifications)
+        await self._emit_timers_event(timers)
+        # cleared only once both events are delivered, so a raising subscriber
+        # leaves the resync pending and the next poll refetches and re-emits both
+        self._notification_resync_required = False
 
     async def sync_dnd_state(self) -> None:
         """Sync Do Not Disturb state for all devices."""

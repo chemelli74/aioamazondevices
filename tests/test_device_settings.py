@@ -129,7 +129,7 @@ async def test_get_devices_data_retries_failed_notification_sync(
     expected: list[Any],
 ) -> None:
     """A notification sync that failed is retried by the next poll."""
-    get_notifications = AsyncMock(return_value={})
+    get_notifications = AsyncMock(return_value=({}, {}))
     api._notification_resync_required = resync_required
     monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=True))
     monkeypatch.setattr(
