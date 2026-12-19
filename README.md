@@ -75,6 +75,14 @@ The script accept command line arguments or a library_test.json config file:
 }
 ```
 
+## GraphQL response validation
+
+GraphQL endpoint discovery rejects malformed envelopes and lists containing
+non-object endpoints. An invalid `errors` field is treated as an error. The
+library logs caller-defined query labels instead of server-provided error
+messages, paths or raw endpoint data. Consumers may see less detail in logs
+and malformed responses may be rejected earlier than before.
+
 ## Known Issues & Limitations
 
 See [wiki](https://github.com/chemelli74/aioamazondevices/wiki/Known-Issues-and-Limitations)

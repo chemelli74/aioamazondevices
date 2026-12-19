@@ -222,47 +222,54 @@ def parse_device_details(model: str | None) -> tuple[str | None, str | None]:
     return model, None
 
 
-def check_and_log_graphql_errors(
-    query_name: str, graphql_response: dict[str, Any]
-) -> bool:
-    """Check for GraphQL errors and log them.
+def _unwrap_graphql_response(response: object) -> dict[str, Any] | None:
+    """Return the first GraphQL response object, if its envelope is valid."""
+    if not isinstance(response, dict):
+        return None
+    if ARRAY_WRAPPER not in response:
+        return response
+    wrapped = response[ARRAY_WRAPPER]
+    if isinstance(wrapped, list) and wrapped and isinstance(wrapped[0], dict):
+        return wrapped[0]
+    return None
 
-    Returns True if errors were found, False otherwise.
+
+def check_and_log_graphql_errors(query_name: str, graphql_response: object) -> bool:
+    """Log GraphQL errors without server-supplied messages or paths.
+
+    The query name must be a trusted, caller-defined label. A malformed response
+    envelope is handled by the caller's structural validation. An invalid errors
+    field is treated as an error.
     """
-    if graphql_response.get(ARRAY_WRAPPER):
-        errors = graphql_response[ARRAY_WRAPPER][0].get("errors", [])
-    else:
-        errors = graphql_response.get("errors", [])
-
-    if not errors:
+    response = _unwrap_graphql_response(graphql_response)
+    if response is None:
         return False
 
-    for error in errors:
-        msg = error.get("message", "Unknown error")
-        path = error.get("path", "Unknown path")
-        _LOGGER.error("Error running query: %s - %s for path %s", query_name, msg, path)
+    errors = response.get("errors", [])
+    if not isinstance(errors, list):
+        _LOGGER.error("Malformed GraphQL errors in %s", query_name)
+        return True
 
-    return True
+    for _ in errors:
+        _LOGGER.error("Error running query: %s", query_name)
+
+    return bool(errors)
 
 
 def validate_graphql_endpoint_shape(
-    query_name: str, endpoint_resp: dict[str, Any]
+    query_name: str, endpoint_resp: object
 ) -> list[dict[str, Any]] | None:
-    """Return the endpoints of a GraphQL listEndpoints response."""
+    """Return valid endpoint objects without logging the response payload."""
+    response = _unwrap_graphql_response(endpoint_resp)
     try:
-        response = endpoint_resp
-        if ARRAY_WRAPPER in response:
-            response = response[ARRAY_WRAPPER][0]
-        endpoints = response["data"]["listEndpoints"]["endpoints"]
+        endpoints = response["data"]["listEndpoints"]["endpoints"] if response else None
     except (KeyError, IndexError, TypeError):
         endpoints = None
 
-    if not isinstance(endpoints, list):
-        _LOGGER.error(
-            "Malformed endpoint data received in %s: %s",
-            query_name,
-            scrub_fields(endpoint_resp),
-        )
+    if not isinstance(endpoints, list) or not all(
+        isinstance(endpoint, dict) for endpoint in endpoints
+    ):
+        _LOGGER.error("Malformed endpoint data received in %s", query_name)
         return None
 
     return endpoints
