@@ -725,3 +725,35 @@ async def test_refresh_auth_cookies(
         },
         "store_authentication_cookie": {"cookie": "NEW_SESSION"},
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "refresh_result",
+    [
+        pytest.param((False, {}), id="refresh-failed"),
+        pytest.param((False, {REFRESH_ACCESS_TOKEN: "FRESH"}), id="failed-with-data"),
+        pytest.param((True, {}), id="missing"),
+        pytest.param((True, {REFRESH_ACCESS_TOKEN: None}), id="null"),
+        pytest.param((True, {REFRESH_ACCESS_TOKEN: "   "}), id="blank"),
+        pytest.param((True, {REFRESH_ACCESS_TOKEN: 123}), id="number"),
+    ],
+)
+async def test_capability_registration_requires_valid_refresh(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_result: tuple[bool, dict[str, Any]],
+) -> None:
+    """Do not send a capability request without a valid fresh access token."""
+    refresh_data = AsyncMock(return_value=refresh_result)
+    session_request = AsyncMock()
+    monkeypatch.setattr(api._http_wrapper, "refresh_data", refresh_data)
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+
+    with pytest.raises(
+        CannotRegisterDevice, match="Unable to refresh Amazon access token"
+    ):
+        await api._login._register_device_capabilities()
+
+    refresh_data.assert_awaited_once_with(REFRESH_ACCESS_TOKEN)
+    session_request.assert_not_awaited()

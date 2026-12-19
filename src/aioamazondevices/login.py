@@ -266,7 +266,12 @@ class AmazonLogin:
         """Register device capabilities."""
         _LOGGER.debug("Device capabilities for HTTP2: started registration")
 
-        _, json_token_resp = await self._http_wrapper.refresh_data(REFRESH_ACCESS_TOKEN)
+        refreshed, json_token_resp = await self._http_wrapper.refresh_data(
+            REFRESH_ACCESS_TOKEN
+        )
+        token = json_token_resp.get(REFRESH_ACCESS_TOKEN)
+        if not refreshed or not isinstance(token, str) or not token.strip():
+            raise CannotRegisterDevice("Unable to refresh Amazon access token")
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.PUT,
             url=URL.joinpath(
@@ -274,9 +279,7 @@ class AmazonLogin:
             ),
             input_data=DEVICE_CAPABILITIES,
             json_data=True,
-            extended_headers={
-                "Authorization": f"Bearer {json_token_resp.get(REFRESH_ACCESS_TOKEN)}"
-            },
+            extended_headers={"Authorization": f"Bearer {token}"},
         )
 
         if raw_resp.status != HTTPStatus.NO_CONTENT:
