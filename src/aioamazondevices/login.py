@@ -409,14 +409,19 @@ class AmazonLogin:
             remaining := (code_pair.expires_at - datetime.now(UTC)).total_seconds()
         ) > 0:
             try:
-                login_data = await self._register_device_with_auth_data(auth_data)
+                login_data = await asyncio.wait_for(
+                    self._register_device_with_auth_data(auth_data),
+                    timeout=remaining,
+                )
             except (
                 CannotAuthenticate,
                 CannotConnect,
                 TemporarilyUnavailable,
+                TimeoutError,
             ) as exc:
                 _LOGGER.debug("Device code not confirmed yet: %s", repr(exc))
-                await asyncio.sleep(min(code_pair.polling_interval, remaining))
+                remaining = (code_pair.expires_at - datetime.now(UTC)).total_seconds()
+                await asyncio.sleep(min(code_pair.polling_interval, max(remaining, 0)))
             else:
                 return await self._finalize_login(login_data)
 

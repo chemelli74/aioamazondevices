@@ -3,6 +3,7 @@
 
 """Tests for the Amazon login flow."""
 
+import asyncio
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -873,6 +874,53 @@ async def test_login_mode_codepair_complete_already_expired(
         await api._login.login_mode_codepair_complete(CODEPAIR)
 
     session_request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_complete_retry_waits_count_towards_expiry(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
+) -> None:
+    """The wrapper's retry delays use up the time left to confirm the code."""
+    codepair_clock.now.return_value += timedelta(seconds=592)
+    unavailable = MagicMock(
+        status=HTTPStatus.SERVICE_UNAVAILABLE, cookies={}, headers={}
+    )
+    monkeypatch.setattr(
+        api._http_wrapper._session,
+        "request",
+        AsyncMock(side_effect=[unavailable, unavailable, unavailable]),
+    )
+
+    with pytest.raises(CannotAuthenticate, match="expired"):
+        await api._login.login_mode_codepair_complete(CODEPAIR)
+
+    # The wrapper's two retry delays, then only the second left before expiry
+    assert codepair_clock.sleep.await_args_list == [call(2), call(5), call(1)]
+
+
+@pytest.mark.anyio
+async def test_login_mode_codepair_complete_pending_request_hits_expiry(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
+) -> None:
+    """A request still pending at expiry is cut short at the expiry."""
+    login = api._login
+    codepair_clock.now.return_value = CODEPAIR.expires_at - timedelta(milliseconds=200)
+
+    async def register_device_with_auth_data(
+        _auth_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Stay pending until cancelled."""
+        await asyncio.Event().wait()
+        return {}
+
+    register = AsyncMock(side_effect=register_device_with_auth_data)
+    monkeypatch.setattr(login, "_register_device_with_auth_data", register)
+
+    with pytest.raises(CannotAuthenticate, match="expired"):
+        await login.login_mode_codepair_complete(CODEPAIR)
+
+    register.assert_awaited_once()
+    assert codepair_clock.sleep.await_args_list == [call(0.2)]
 
 
 @pytest.mark.anyio
