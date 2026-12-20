@@ -924,14 +924,23 @@ async def test_login_mode_codepair_complete_pending_request_hits_expiry(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(HTTPStatus.BAD_GATEWAY, id="bad-gateway"),
+        pytest.param(HTTPStatus.SERVICE_UNAVAILABLE, id="service-unavailable"),
+        pytest.param(HTTPStatus.GATEWAY_TIMEOUT, id="gateway-timeout"),
+    ],
+)
 async def test_login_mode_codepair_complete_survives_server_errors(
-    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    codepair_clock: MagicMock,
+    status: HTTPStatus,
 ) -> None:
-    """Polling continues after the wrapper's own retries of a 503 run out."""
+    """Polling continues after the wrapper's own retries of a server error run out."""
     login = api._login
-    unavailable = MagicMock(
-        status=HTTPStatus.SERVICE_UNAVAILABLE, cookies={}, headers={}
-    )
+    unavailable = MagicMock(status=status, cookies={}, headers={})
     success = MagicMock(
         status=HTTPStatus.OK, cookies={}, headers={}, read=AsyncMock(return_value=b"")
     )

@@ -52,7 +52,9 @@ from .utils import _LOGGER, scrub_fields
 
 RETRYABLE_STATUSES = (
     HTTPStatus.INTERNAL_SERVER_ERROR,
+    HTTPStatus.BAD_GATEWAY,
     HTTPStatus.SERVICE_UNAVAILABLE,
+    HTTPStatus.GATEWAY_TIMEOUT,
     HTTPStatus.TOO_MANY_REQUESTS,
 )
 
