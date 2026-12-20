@@ -794,6 +794,34 @@ async def test_login_mode_codepair_start(
 
 
 @pytest.mark.anyio
+async def test_login_mode_codepair_start_expiry_starts_at_request(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch, codepair_clock: MagicMock
+) -> None:
+    """Time spent handling the response does not extend the code lifetime."""
+
+    async def session_request(**_kwargs: object) -> tuple[None, MagicMock]:
+        """Move the clock on while the response is handled."""
+        codepair_clock.now.return_value += timedelta(seconds=30)
+        return None, MagicMock(status=HTTPStatus.OK)
+
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "response_to_json",
+        AsyncMock(
+            return_value={
+                "public_code": "AB12C",
+                "private_code": "PRIVATE_CODE",
+                "expires_in": 600,
+                "polling_interval_in_seconds": 5,
+            }
+        ),
+    )
+
+    assert await api._login.login_mode_codepair_start() == CODEPAIR
+
+
+@pytest.mark.anyio
 async def test_login_mode_codepair_start_invalid_response(
     api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
 ) -> None:

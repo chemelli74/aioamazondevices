@@ -352,6 +352,7 @@ class AmazonLogin:
             },
         }
 
+        requested_at = datetime.now(UTC)
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
             url=URL.joinpath(
@@ -371,7 +372,7 @@ class AmazonLogin:
                 "Invalid create/codepair response: missing public_code or private_code"
             )
 
-        expires_at = datetime.now(UTC) + timedelta(
+        expires_at = requested_at + timedelta(
             seconds=int(resp_json.get("expires_in", CODEPAIR_DURATION))
         )
         polling_interval = int(
