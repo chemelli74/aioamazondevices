@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.4.0 (2026-12-21)
+
+### Features
+
+- Add shuffle option ([`36dc035`](https://github.com/chemelli74/aioamazondevices/commit/36dc03560943513396ad352ae72f1ca4405b82ef))
+
+
 ## v18.3.3 (2026-12-21)
 
 ### Bug fixes
