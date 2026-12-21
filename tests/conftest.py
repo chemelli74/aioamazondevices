@@ -127,6 +127,7 @@ def make_device() -> Callable[..., AmazonDevice]:
         device_type: str = TEST_DEVICE_TYPE,
         voice_control_supported: bool = True,
         media_player_supported: bool = False,
+        manufacturer: str | None = None,
     ) -> AmazonDevice:
         return AmazonDevice(
             account_name=f"Echo {serial}",
@@ -139,7 +140,7 @@ def make_device() -> Callable[..., AmazonDevice]:
             device_cluster_members={},
             online=online,
             serial_number=serial,
-            manufacturer=None,
+            manufacturer=manufacturer,
             model=None,
             software_version=None,
             hardware_version=None,

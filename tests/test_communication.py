@@ -11,24 +11,25 @@ import meteorjson
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.const.devices import DEVICE_TYPE_AQM
+from aioamazondevices.const.devices import AMAZON_MANUFACTURER, DEVICE_TYPE_AQM
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.structures import AmazonDevice
 
 from .const import FIXTURES_DIR
 
-# devices-v2 fixture (one model each) and whether its preferences are requested
-DEVICES_V2_REQUESTED: dict[str, bool] = {
-    "alexa_app_ios": False,
-    "alexa_app_pc": False,
-    "echo_dot_3rd_gen": True,
-    "echo_dot_5th_gen": True,
-    "echo_dot_5th_gen_with_clock": True,
-    "echo_pop": True,
-    "fire_tv_stick_4k_2nd_gen": True,
-    "lenovo_show_mode": True,
-    "sony_wf_1000xm4": False,
-    "speaker_group": False,
+# devices-v2 fixture (one model each), its manufacturer and whether its
+# preferences are requested
+DEVICES_V2_REQUESTED: dict[str, tuple[str, bool]] = {
+    "alexa_app_ios": (AMAZON_MANUFACTURER, False),
+    "alexa_app_pc": (AMAZON_MANUFACTURER, False),
+    "echo_dot_3rd_gen": (AMAZON_MANUFACTURER, True),
+    "echo_dot_5th_gen": (AMAZON_MANUFACTURER, True),
+    "echo_dot_5th_gen_with_clock": (AMAZON_MANUFACTURER, True),
+    "echo_pop": (AMAZON_MANUFACTURER, True),
+    "fire_tv_stick_4k_2nd_gen": (AMAZON_MANUFACTURER, True),
+    "lenovo_show_mode": ("Lenovo", False),
+    "sony_wf_1000xm4": ("Sony", False),
+    "speaker_group": (AMAZON_MANUFACTURER, False),
 }
 DEVICES_V2: dict[str, dict[str, Any]] = {
     name: meteorjson.loads((FIXTURES_DIR / "devices_v2" / f"{name}.json").read_text())
@@ -57,6 +58,7 @@ def _device(
         "device_family": raw["deviceFamily"],
         "device_type": raw["deviceType"],
         "capabilities": raw["capabilities"],
+        "manufacturer": DEVICES_V2_REQUESTED[model][0],
     }
     return make_device(raw["serialNumber"], **(kwargs | (overrides or {})))
 
@@ -123,7 +125,7 @@ async def test_get_communication_preferences_keeps_cached_values(
     ("model", "requested"),
     [
         pytest.param(model, requested, id=model)
-        for model, requested in DEVICES_V2_REQUESTED.items()
+        for model, (_, requested) in DEVICES_V2_REQUESTED.items()
     ],
 )
 async def test_get_communication_preferences_models(
@@ -159,17 +161,9 @@ async def test_get_communication_preferences_models(
             id="air-quality-monitor",
         ),
         pytest.param(
-            (
-                "sony_wf_1000xm4",
-                {
-                    "capabilities": [
-                        *_raw("sony_wf_1000xm4")["capabilities"],
-                        "FAR_FIELD_WAKE_WORD",
-                    ]
-                },
-            ),
+            ("echo_dot_3rd_gen", {"manufacturer": None}),
             {SERIAL: ANNOUNCEMENTS_ON},
-            id="far-field-vox-accessory",
+            id="unknown-manufacturer",
         ),
     ],
 )
@@ -180,7 +174,7 @@ async def test_get_communication_preferences_variant_devices(
     variant: tuple[str, dict[str, Any]],
     expected: dict[str, dict[str, str]],
 ) -> None:
-    """Models without a fixture are handled by device type and capabilities."""
+    """Models without a fixture are handled by device type and manufacturer."""
     session_request = mock_json_response(_preferences("ON"))
 
     result = await api._communication_handler.get_communication_preferences(
