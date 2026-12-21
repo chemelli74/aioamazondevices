@@ -13,6 +13,7 @@ import pytest
 from yarl import URL
 
 from aioamazondevices.api import AmazonEchoApi
+from aioamazondevices.const.devices import SPEAKER_GROUP_FAMILY
 from aioamazondevices.const.http import (
     ARRAY_WRAPPER,
     URI_DEVICE_VOLUMES,
@@ -573,6 +574,28 @@ async def test_call_alexa_music_unknown_provider_raises(
         await api.call_alexa_music(
             make_device(TEST_SERIAL_1, media_player_supported=True), "jazz", "SPOTIFY"
         )
+
+    send_message.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_call_alexa_music_on_speaker_group_raises(
+    api: AmazonEchoApi,
+    send_message: AsyncMock,
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Music playback is rejected for speaker groups before anything is sent."""
+    group = make_device(TEST_SERIAL_GROUP, device_family=SPEAKER_GROUP_FAMILY)
+    api._media_handler._music_providers = {
+        TEST_MUSIC_PROVIDER_ID: AmazonMusicProvider(
+            TEST_MUSIC_PROVIDER_ID, "Amazon Music", "AVAILABLE", default_provider=True
+        )
+    }
+
+    with pytest.raises(
+        InvalidInputError, match="Music playback is not supported for speaker groups"
+    ):
+        await api.call_alexa_music(group, "jazz", TEST_MUSIC_PROVIDER_ID)
 
     send_message.assert_not_awaited()
 
