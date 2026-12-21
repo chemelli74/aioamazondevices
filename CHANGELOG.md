@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.3.3 (2026-12-21)
+
+### Bug fixes
+
+- Skip communications preferences for non-amazon devices ([`842b060`](https://github.com/chemelli74/aioamazondevices/commit/842b0605dc6c02010ec2264f3409038fa556e279))
+
+
 ## v18.3.2 (2026-12-21)
 
 ### Bug fixes
