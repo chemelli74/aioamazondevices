@@ -11,6 +11,7 @@ import pytest
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import (
+    AMAZON_MANUFACTURER,
     DEVICE_TYPE_AQM,
     DEVICE_TYPE_SMART_PLUG_GEN1,
     DEVICE_TYPE_SMART_PLUG_GEN2,
@@ -70,7 +71,7 @@ def _endpoint(
     *,
     device_type: str = "ECHO_TYPE",
     model: str | None = "Echo Dot (5th Gen)",
-    manufacturer: str | None = "Amazon",
+    manufacturer: str | None = AMAZON_MANUFACTURER,
     display_category: str = "ALEXA_VOICE_ENABLED",
 ) -> dict[str, Any]:
     """Build a GraphQL endpoint entry."""
@@ -169,7 +170,7 @@ async def test_graphql_drives_the_device_list(
     assert device.entity_id == f"entity-{TEST_SERIAL_1}"
     assert device.model == "Echo Dot"
     assert device.hardware_version == "5th Gen"
-    assert device.manufacturer == "Amazon"
+    assert device.manufacturer == AMAZON_MANUFACTURER
     assert device.primary_display_category == "ALEXA_VOICE_ENABLED"
     assert device.media_player_supported
     assert device.voice_control_supported
@@ -263,7 +264,7 @@ async def test_endpoint_only_devices_are_created(
     device = handler.devices[serial_number]
     assert device.device_type == device_type
     assert device.device_family == "Endpoint Only"
-    assert device.manufacturer == "Amazon"
+    assert device.manufacturer == AMAZON_MANUFACTURER
     assert device.model == model
     assert device.software_version == "1234"
     assert not device.voice_control_supported
@@ -318,7 +319,7 @@ async def test_smart_plug_endpoint_only_devices_are_created(
     assert device.device_family == "Endpoint Only"
     assert device.model == "Smart Plug"
     assert device.hardware_version == hardware_version
-    assert device.manufacturer == "Amazon"
+    assert device.manufacturer == AMAZON_MANUFACTURER
     assert not device.voice_control_supported
     assert device.endpoint_id == f"endpoint-{serial_number}"
 
@@ -522,7 +523,7 @@ async def test_devices_v2_data_enriches_the_endpoint_device(
     assert device.account_name == f"Device {TEST_SERIAL_1}"
     assert device.endpoint_id == f"endpoint-{TEST_SERIAL_1}"
     assert device.entity_id == f"entity-{TEST_SERIAL_1}"
-    assert device.manufacturer == "Amazon"
+    assert device.manufacturer == AMAZON_MANUFACTURER
     assert device.software_version == "1234"
 
 

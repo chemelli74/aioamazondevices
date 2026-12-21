@@ -1,0 +1,47 @@
+{
+  "devices": [
+    {
+      "accountName": "Everywhere",
+      "appDeviceList": [],
+      "associatedUnitIds": null,
+      "capabilities": [
+        "MUSIC_SKILL",
+        "AUDIBLE",
+        "PANDORA",
+        "APPLE_MUSIC",
+        "TIDAL",
+        "AUDIO_PLAYER",
+        "SIRIUSXM",
+        "AMAZON_MUSIC",
+        "VOLUME_SETTING",
+        "I_HEART_RADIO",
+        "SALMON",
+        "TUNE_IN",
+        "KINDLE_BOOKS",
+        "DEEZER",
+        "MICROPHONE"
+      ],
+      "charging": null,
+      "clusterMembers": [
+        "REDACTED_SERIAL_02",
+        "REDACTED_SERIAL_03",
+        "REDACTED_SERIAL_04"
+      ],
+      "deviceAccountId": "REDACTED_ACCOUNT_ID_01",
+      "deviceFamily": "WHA",
+      "deviceOwnerCustomerId": "REDACTED_CUSTOMER_ID_01",
+      "deviceType": "A3C9PE6TNYLTCH",
+      "deviceTypeFriendlyName": null,
+      "essid": null,
+      "language": null,
+      "macAddress": null,
+      "online": true,
+      "parentClusters": [],
+      "postalCode": null,
+      "registrationId": null,
+      "remainingBatteryLevel": null,
+      "serialNumber": "REDACTED_SERIAL_01",
+      "softwareVersion": "0"
+    }
+  ]
+}
