@@ -20,6 +20,11 @@ from aioamazondevices.const.http import (
     URI_MEDIA_STATE,
     URI_MUSIC_PROVIDERS,
 )
+from aioamazondevices.const.metadata import (
+    MEDIA_SETTING_ENABLED,
+    MEDIA_SETTING_SELECTED,
+    SHUFFLE_STATES_ACTIVE,
+)
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import (
     AmazonDevice,
@@ -177,24 +182,22 @@ class AmazonMediaHandler:
             str_media_progress = now_playing.get("progress", {}).get("mediaProgress")
             transport = now_playing.get("transport", {})
             provider = now_playing.get("provider", {})
+            shuffle = transport.get("shuffle")
             media_states[serial_number] = AmazonMediaState(
                 player_state=now_playing.get("playerState"),
                 now_playing_url=now_playing.get("mainArt", {}).get("largeUrl"),
                 now_playing_title=now_playing.get("infoText", {}).get("title"),
                 now_playing_line1=now_playing.get("infoText", {}).get("subText1"),
                 now_playing_line2=now_playing.get("infoText", {}).get("subText2"),
-                next_enabled=transport.get("next") == "ENABLED",
-                previous_enabled=transport.get("previous") == "ENABLED",
-                pause_enabled=transport.get("playPause") == "ENABLED",
-                seek_forward_enabled=transport.get("seekForward") == "ENABLED",
-                seek_back_enabled=transport.get("seekBack") == "ENABLED",
-                shuffle_enabled=transport.get("shuffle") in ("ENABLED", "SELECTED"),
-                shuffle_on=(
-                    transport.get("shuffle") == "SELECTED"
-                    if transport.get("shuffle") in ("ENABLED", "SELECTED")
-                    else None
-                ),
-                repeat_enabled=transport.get("repeat") == "ENABLED",
+                next_enabled=transport.get("next") == MEDIA_SETTING_ENABLED,
+                previous_enabled=transport.get("previous") == MEDIA_SETTING_ENABLED,
+                pause_enabled=transport.get("playPause") == MEDIA_SETTING_ENABLED,
+                seek_forward_enabled=transport.get("seekForward")
+                == MEDIA_SETTING_ENABLED,
+                seek_back_enabled=transport.get("seekBack") == MEDIA_SETTING_ENABLED,
+                shuffle_enabled=shuffle in SHUFFLE_STATES_ACTIVE,
+                shuffle_on=shuffle == MEDIA_SETTING_SELECTED,
+                repeat_enabled=transport.get("repeat") == MEDIA_SETTING_ENABLED,
                 media_length=(
                     int(str_media_length) // 1000
                     if str_media_length is not None

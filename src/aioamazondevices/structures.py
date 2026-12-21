@@ -161,7 +161,7 @@ class AmazonMediaState:
     seek_forward_enabled: bool
     seek_back_enabled: bool
     shuffle_enabled: bool
-    shuffle_on: bool | None
+    shuffle_on: bool
     repeat_enabled: bool
     media_length: int | None
     media_position: int | None

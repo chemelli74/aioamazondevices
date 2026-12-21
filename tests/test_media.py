@@ -51,7 +51,7 @@ EMPTY_MEDIA_STATE = AmazonMediaState(
     seek_forward_enabled=False,
     seek_back_enabled=False,
     shuffle_enabled=False,
-    shuffle_on=None,
+    shuffle_on=False,
     repeat_enabled=False,
     media_length=None,
     media_position=None,
@@ -361,9 +361,9 @@ async def test_sync_media_state_parses_now_playing(
     [
         pytest.param({"shuffle": "SELECTED"}, (True, True), id="selected"),
         pytest.param({"shuffle": "ENABLED"}, (True, False), id="enabled"),
-        pytest.param({"shuffle": "DISABLED"}, (False, None), id="disabled"),
-        pytest.param({"shuffle": "HIDDEN"}, (False, None), id="hidden"),
-        pytest.param({}, (False, None), id="missing"),
+        pytest.param({"shuffle": "DISABLED"}, (False, False), id="disabled"),
+        pytest.param({"shuffle": "HIDDEN"}, (False, False), id="hidden"),
+        pytest.param({}, (False, False), id="missing"),
     ],
 )
 async def test_sync_media_state_parses_shuffle(
