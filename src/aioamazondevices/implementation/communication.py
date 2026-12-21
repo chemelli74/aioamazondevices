@@ -8,6 +8,7 @@ from http import HTTPMethod
 from yarl import URL
 
 from aioamazondevices.const.devices import (
+    AMAZON_MANUFACTURER,
     ENDPOINT_ONLY_DEVICES,
     SPEAKER_GROUP_FAMILY,
 )
@@ -78,6 +79,7 @@ class AlexaCommunicationsHandler:
             if (
                 device.device_family == SPEAKER_GROUP_FAMILY
                 or device.device_type in ENDPOINT_ONLY_DEVICES
+                or device.manufacturer not in (AMAZON_MANUFACTURER, None)
             ):
                 # avoid unnecessary call for devices that don't support communications
                 continue

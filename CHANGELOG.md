@@ -1,5 +1,26 @@
 # Changelog
 
+## v18.4.0 (2026-12-21)
+
+### Features
+
+- Add shuffle option ([`36dc035`](https://github.com/chemelli74/aioamazondevices/commit/36dc03560943513396ad352ae72f1ca4405b82ef))
+
+
+## v18.3.3 (2026-12-21)
+
+### Bug fixes
+
+- Skip communications preferences for non-amazon devices ([`842b060`](https://github.com/chemelli74/aioamazondevices/commit/842b0605dc6c02010ec2264f3409038fa556e279))
+
+
+## v18.3.2 (2026-12-21)
+
+### Bug fixes
+
+- Prevent music playback on speaker groups ([`fd8e9e8`](https://github.com/chemelli74/aioamazondevices/commit/fd8e9e84ce3f15eb1490bd1785c2daf3a60f8d1f))
+
+
 ## v18.3.1 (2026-12-16)
 
 ### Documentation

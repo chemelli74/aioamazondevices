@@ -20,6 +20,11 @@ from aioamazondevices.const.http import (
     URI_MEDIA_STATE,
     URI_MUSIC_PROVIDERS,
 )
+from aioamazondevices.const.metadata import (
+    MEDIA_SETTING_ENABLED,
+    MEDIA_SETTING_SELECTED,
+    SHUFFLE_STATES_ACTIVE,
+)
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import (
     AmazonDevice,
@@ -133,19 +138,21 @@ class AmazonMediaHandler:
         str_media_progress = now_playing.get("progress", {}).get("mediaProgress")
         transport = now_playing.get("transport", {})
         provider = now_playing.get("provider", {})
+        shuffle = transport.get("shuffle")
         return AmazonMediaState(
             player_state=now_playing.get("playerState"),
             now_playing_url=now_playing.get("mainArt", {}).get("largeUrl"),
             now_playing_title=now_playing.get("infoText", {}).get("title"),
             now_playing_line1=now_playing.get("infoText", {}).get("subText1"),
             now_playing_line2=now_playing.get("infoText", {}).get("subText2"),
-            next_enabled=transport.get("next") == "ENABLED",
-            previous_enabled=transport.get("previous") == "ENABLED",
-            pause_enabled=transport.get("playPause") == "ENABLED",
-            seek_forward_enabled=transport.get("seekForward") == "ENABLED",
-            seek_back_enabled=transport.get("seekBackward") == "ENABLED",
-            shuffle_enabled=transport.get("shuffle") == "ENABLED",
-            repeat_enabled=transport.get("repeat") == "ENABLED",
+            next_enabled=transport.get("next") == MEDIA_SETTING_ENABLED,
+            previous_enabled=transport.get("previous") == MEDIA_SETTING_ENABLED,
+            pause_enabled=transport.get("playPause") == MEDIA_SETTING_ENABLED,
+            seek_forward_enabled=transport.get("seekForward") == MEDIA_SETTING_ENABLED,
+            seek_back_enabled=transport.get("seekBackward") == MEDIA_SETTING_ENABLED,
+            shuffle_enabled=shuffle in SHUFFLE_STATES_ACTIVE,
+            shuffle_on=shuffle == MEDIA_SETTING_SELECTED,
+            repeat_enabled=transport.get("repeat") == MEDIA_SETTING_ENABLED,
             media_length=(
                 int(str_media_length) // 1000 if str_media_length is not None else None
             ),
@@ -309,7 +316,10 @@ class AmazonMediaHandler:
         }
 
     async def send_media_command(
-        self, device: AmazonDevice, command: AmazonMediaControls
+        self,
+        device: AmazonDevice,
+        command: AmazonMediaControls,
+        command_setting: bool | None = None,
     ) -> None:
         """Send media control command."""
         query_string = {
@@ -320,7 +330,9 @@ class AmazonMediaHandler:
             self._session_state_data.alexa_website_url, URI_MEDIA_CONTROL
         )
         url = url.with_query(query_string)
-        payload = {"type": command.value}
+        payload: dict[str, Any] = {"type": command.value}
+        if command_setting is not None:
+            payload[command.name.lower()] = command_setting
         await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
             url=url,

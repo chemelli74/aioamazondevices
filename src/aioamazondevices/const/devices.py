@@ -6,6 +6,7 @@
 from .http import AMAZON_DEVICE_TYPE
 
 SPEAKER_GROUP_FAMILY = "WHA"
+AMAZON_MANUFACTURER = "Amazon"
 
 DEVICE_TYPE_SMART_PLUG_GEN1 = "ANH27KST2WA2G"
 DEVICE_TYPE_SMART_PLUG_GEN2 = "A78UMGU60DBEC"
@@ -29,39 +30,39 @@ ENDPOINT_ONLY_DEVICES: list[str] = [
 DEVICE_TYPES_HARDCODED_METADATA: dict[str, dict[str, str]] = {
     DEVICE_TYPE_SMART_PLUG_GEN1: {
         "model": "Smart Plug (1st Gen)",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_SMART_PLUG_GEN2: {
         "model": "Smart Plug (2nd Gen)",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_AQM: {
         "model": "Air Quality Monitor",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_AUTO_GEN2: {
         "model": "Echo Auto (2nd Generation)",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_CUBE_GEN3: {
         "model": "Fire TV Cube (3rd Generation)",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_ECHO_SPOT_GEN1: {
         "model": "Echo Spot (1st Generation)",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_GLOW: {
         "model": "Echo Glow",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_SPEAKER_GROUP: {
         "model": "Speaker Group",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_STEREO_PAIR: {
         "model": "Stereo Pair",
-        "manufacturer": "Amazon",
+        "manufacturer": AMAZON_MANUFACTURER,
     },
 }
 
