@@ -221,6 +221,43 @@ async def test_now_playing_event_unknown_session_resyncs(api: AmazonEchoApi) -> 
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("loaded_devices")
+async def test_now_playing_event_resyncs_when_not_initialized(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A now playing event is not trusted against a stale session cache.
+
+    After a reconnect resync fails ``_media_state_initialized`` stays False, so
+    a membership change missed while disconnected could leave the cache naming
+    the wrong devices. The handler must run a full sync before applying the
+    update rather than resolving it against the stale serials.
+    """
+    # Prime the cache with the pre-change membership (session on SERIAL_1).
+    await api._handle_media_sessions_updated_event()
+    assert api._media_handler.media_sessions[TEST_SESSION_1].device_serials == [
+        TEST_SERIAL_1
+    ]
+
+    # A failed reconnect resync leaves the flag cleared, and while disconnected
+    # the session moved to SERIAL_2.
+    api._media_state_initialized = False
+    fetch = AsyncMock(return_value=[_session(TEST_SESSION_1, [TEST_SERIAL_2])])
+    monkeypatch.setattr(api._media_handler, "_fetch_media_sessions", fetch)
+
+    await api._handle_now_playing_updated_event(
+        _now_playing_event(TEST_SESSION_1, "PLAYING")
+    )
+
+    # The full sync ran and picked up the new membership instead of trusting
+    # the stale serials.
+    fetch.assert_awaited_once()
+    states = await api._media_handler.media_states
+    assert states[TEST_SERIAL_2].player_state == "PLAYING"
+    assert states[TEST_SERIAL_1].player_state is None
+
+
+@pytest.mark.anyio
 async def test_playing_session_takes_priority_over_paused(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],

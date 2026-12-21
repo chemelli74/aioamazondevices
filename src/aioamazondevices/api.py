@@ -159,6 +159,7 @@ class AmazonEchoApi:
         )
 
         self._device_volumes_initialized: bool = False
+        self._media_state_initialized: bool = False
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
@@ -469,6 +470,7 @@ class AmazonEchoApi:
             # triggers the full sync before applying its update
             self._dnd_initialized = False
             self._device_volumes_initialized = False
+            self._media_state_initialized = False
             sync_calls = [self.sync_dnd_state, self.sync_media_state]
             # notification changes are not sent in the push, so only refetch
             # them for subscribers
@@ -591,6 +593,7 @@ class AmazonEchoApi:
             return
 
         await self._media_handler.sync_media_state(self._device_handler.devices)
+        self._media_state_initialized = True
         await self._emit_media_state_event()
 
     async def _handle_now_playing_updated_event(self, payload: dict[str, Any]) -> None:
@@ -600,6 +603,14 @@ class AmazonEchoApi:
                 "have not been loaded yet"
             )
             return
+
+        # A full sync must succeed before incremental updates can be trusted:
+        # otherwise a stale session cache (e.g. a membership change missed while
+        # disconnected, with the reconnect resync having failed) would resolve
+        # the update against the wrong device serials.
+        if not self._media_state_initialized:
+            await self._media_handler.sync_media_state(self._device_handler.devices)
+            self._media_state_initialized = True
 
         await self._media_handler.apply_now_playing_update(
             payload, self._device_handler.devices
@@ -894,6 +905,7 @@ class AmazonEchoApi:
 
         await self._emit_volume_state_event()
         await self._media_handler.sync_media_state(self._device_handler.devices)
+        self._media_state_initialized = True
         await self._emit_media_state_event()
 
     async def _emit_media_state_event(self) -> None:

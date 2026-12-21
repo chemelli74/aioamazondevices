@@ -145,7 +145,7 @@ class AmazonMediaControls(StrEnum):
     FastForward = "ForwardCommand"
 
 
-@dataclass
+@dataclass(frozen=True)
 class AmazonMediaState:
     """Amazon media state class."""
 

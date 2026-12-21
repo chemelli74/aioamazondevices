@@ -162,19 +162,23 @@ class AmazonMediaHandler:
     @classmethod
     def _build_session(cls, session: dict[str, Any]) -> AmazonMediaSession | None:
         """Build a media session from one ``mediaSessionList`` entry."""
-        session_id = session.get("taskSessionId")
-        if not session_id:
+        if not (session_id := session.get("taskSessionId")):
             return None
 
-        serials: list[str] = []
-        for endpoint in session.get("endpointList") or []:
-            serial = endpoint.get("id", {}).get("deviceSerialNumber")
-            if serial and serial not in serials:
-                serials.append(serial)
-            for member in endpoint.get("memberList") or []:
-                member_serial = member.get("deviceSerialNumber")
-                if member_serial and member_serial not in serials:
-                    serials.append(member_serial)
+        serials = list(
+            dict.fromkeys(
+                serial
+                for endpoint in session.get("endpointList") or []
+                for serial in (
+                    endpoint.get("id", {}).get("deviceSerialNumber"),
+                    *(
+                        member.get("deviceSerialNumber")
+                        for member in endpoint.get("memberList") or []
+                    ),
+                )
+                if serial
+            )
+        )
 
         return AmazonMediaSession(
             session_id=session_id,
@@ -217,13 +221,17 @@ class AmazonMediaHandler:
             if device.media_player_supported
         }
         for session in self._media_sessions.values():
-            is_playing = session.media_state.player_state == "PLAYING"
+            media_state = session.media_state
+            is_playing = media_state.player_state == "PLAYING"
+
             for serial in session.device_serials:
-                if serial not in devices:
+                if serial not in states:
                     continue
+
                 existing = states.get(serial)
                 if existing is None or is_playing or existing.player_state != "PLAYING":
-                    states[serial] = session.media_state
+                    states[serial] = media_state
+
         self._media_states = states
 
     async def sync_media_state(self, devices: dict[str, AmazonDevice]) -> None:
