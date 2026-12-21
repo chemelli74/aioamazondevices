@@ -349,6 +349,38 @@ async def test_resolve_media_states_prefers_playing(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "states_in_order",
+    [
+        pytest.param(["PAUSED", "STOPPED"], id="paused-first"),
+        pytest.param(["STOPPED", "PAUSED"], id="stopped-first"),
+    ],
+)
+async def test_resolve_media_states_prefers_paused_over_stopped(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    states_in_order: list[str],
+) -> None:
+    """A PAUSED session wins over a STOPPED one, whatever the session order."""
+    handler = api._media_handler
+    handler._media_sessions = {
+        f"session-{index}": AmazonMediaSession(
+            session_id=f"session-{index}",
+            device_serials=[TEST_SERIAL_1],
+            media_state=AmazonMediaHandler._parse_now_playing({"playerState": state}),
+        )
+        for index, state in enumerate(states_in_order)
+    }
+
+    handler._resolve_media_states(
+        {TEST_SERIAL_1: make_device(TEST_SERIAL_1, media_player_supported=True)}
+    )
+
+    media_states = await handler.media_states
+    assert media_states[TEST_SERIAL_1].player_state == "PAUSED"
+
+
+@pytest.mark.anyio
 async def test_resolve_media_states_ignores_unknown_serials(
     api: AmazonEchoApi, make_device: Callable[..., AmazonDevice]
 ) -> None:

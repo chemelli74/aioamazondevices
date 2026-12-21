@@ -213,13 +213,28 @@ class AmazonMediaHandler:
         json_data = await self._http_wrapper.response_to_json(raw_resp, "media state")
         return json_data.get("mediaSessionList") or []
 
+    @staticmethod
+    def _state_priority(state: AmazonMediaState) -> int:
+        """Rank a media state so the most relevant session wins per device.
+
+        A device can appear in more than one session (for example grouped and
+        standalone). PLAYING outranks PAUSED, which outranks any other active
+        state (such as STOPPED), which outranks the idle placeholder. This
+        stops, say, a STOPPED group session from discarding a device's
+        standalone PAUSED state.
+        """
+        player_state = state.player_state
+        if player_state is None:
+            return 0
+        return {"PLAYING": 3, "PAUSED": 2}.get(player_state, 1)
+
     def _resolve_media_states(self, devices: dict[str, AmazonDevice]) -> None:
         """Recompute the serial-keyed media states from the tracked sessions.
 
-        Every media player device gets an entry, idle ones an empty state. A
-        device can appear in more than one session (for example grouped and
-        standalone), but only one can be playing, so a PLAYING session takes
-        priority over any other for that device. Only serials of known devices
+        Every media player device gets an entry, idle ones an empty state.
+        When a device appears in more than one session its highest priority
+        state wins (see ``_state_priority``); ties keep the later session, so
+        among equals the newest session wins. Only serials of known devices
         are kept.
         """
         states: dict[str, AmazonMediaState] = {
@@ -229,14 +244,14 @@ class AmazonMediaHandler:
         }
         for session in self._media_sessions.values():
             media_state = session.media_state
-            is_playing = media_state.player_state == "PLAYING"
 
             for serial in session.device_serials:
-                if serial not in states:
+                existing = states.get(serial)
+                if existing is None:
+                    # not a known media player device
                     continue
 
-                existing = states.get(serial)
-                if existing is None or is_playing or existing.player_state != "PLAYING":
+                if self._state_priority(media_state) >= self._state_priority(existing):
                     states[serial] = media_state
 
         self._media_states = states

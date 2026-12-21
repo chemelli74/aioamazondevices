@@ -456,6 +456,12 @@ class AmazonEchoApi:
             self._resync_pending = False
             _LOGGER.debug("HTTP2 stream reconnected, resyncing pushed state")
 
+            # Clear this before the awaits below: until the post-reconnect media
+            # sync runs, the cached session membership may be stale (a session
+            # could have moved to another device while disconnected), so any
+            # now-playing push must trigger a full sync before applying.
+            self._media_state_initialized = False
+
             try:
                 await self._resync_sensors()
             except Exception as err:  # noqa: BLE001
@@ -470,7 +476,6 @@ class AmazonEchoApi:
             # triggers the full sync before applying its update
             self._dnd_initialized = False
             self._device_volumes_initialized = False
-            self._media_state_initialized = False
             sync_calls = [self.sync_dnd_state, self.sync_media_state]
             # notification changes are not sent in the push, so only refetch
             # them for subscribers
