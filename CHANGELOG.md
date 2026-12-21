@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.3.2 (2026-12-21)
+
+### Bug fixes
+
+- Prevent music playback on speaker groups ([`fd8e9e8`](https://github.com/chemelli74/aioamazondevices/commit/fd8e9e84ce3f15eb1490bd1785c2daf3a60f8d1f))
+
+
 ## v18.3.1 (2026-12-16)
 
 ### Documentation
