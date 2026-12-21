@@ -13,6 +13,7 @@ import pytest
 from yarl import URL
 
 from aioamazondevices.api import AmazonEchoApi
+from aioamazondevices.const.devices import SPEAKER_GROUP_FAMILY
 from aioamazondevices.const.http import (
     ARRAY_WRAPPER,
     URI_DEVICE_VOLUMES,
@@ -587,6 +588,41 @@ async def test_set_device_volume_sends_to_each_member(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    "addressable_members",
+    [
+        pytest.param((TEST_SERIAL_1, TEST_SERIAL_2), id="some_addressable"),
+        pytest.param((), id="none_addressable"),
+    ],
+)
+async def test_set_device_volume_skips_unaddressable_cluster_members(
+    api: AmazonEchoApi,
+    send_message: AsyncMock,
+    speaker_group: AmazonDevice,
+    debug_logs: pytest.LogCaptureFixture,
+    addressable_members: tuple[str, ...],
+) -> None:
+    """A non-addressable Echo Sub does not prevent setting the other volumes."""
+    devices = api._device_handler.devices
+    # Amazon includes an Echo Sub in the cluster, but excludes it from devices.
+    speaker_group.device_cluster_members = dict.fromkeys(
+        (*addressable_members, TEST_SERIAL_3)
+    )
+    assert TEST_SERIAL_3 not in devices
+
+    await api.set_device_volume(speaker_group, 35)
+
+    assert send_message.await_args_list == [
+        call(devices[serial], AmazonSequenceType.Volume, "35", None)
+        for serial in addressable_members
+    ]
+    assert (
+        f"Skipping cluster member {TEST_SERIAL_3}: device is not addressable"
+        in debug_logs.text
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     "volume",
     [
         pytest.param(-1, id="below-min"),
@@ -641,6 +677,28 @@ async def test_call_alexa_music_unknown_provider_raises(
         await api.call_alexa_music(
             make_device(TEST_SERIAL_1, media_player_supported=True), "jazz", "SPOTIFY"
         )
+
+    send_message.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_call_alexa_music_on_speaker_group_raises(
+    api: AmazonEchoApi,
+    send_message: AsyncMock,
+    make_device: Callable[..., AmazonDevice],
+) -> None:
+    """Music playback is rejected for speaker groups before anything is sent."""
+    group = make_device(TEST_SERIAL_GROUP, device_family=SPEAKER_GROUP_FAMILY)
+    api._media_handler._music_providers = {
+        TEST_MUSIC_PROVIDER_ID: AmazonMusicProvider(
+            TEST_MUSIC_PROVIDER_ID, "Amazon Music", "AVAILABLE", default_provider=True
+        )
+    }
+
+    with pytest.raises(
+        InvalidInputError, match="Music playback is not supported for speaker groups"
+    ):
+        await api.call_alexa_music(group, "jazz", TEST_MUSIC_PROVIDER_ID)
 
     send_message.assert_not_awaited()
 

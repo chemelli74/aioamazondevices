@@ -206,6 +206,20 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/d
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/WaldenL">
+                    <img src="https://avatars.githubusercontent.com/u/7796467?v=4" width="100;" alt="WaldenL"/>
+                    <br />
+                    <sub><b>Walden Leverich</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/midsummerred32">
+                    <img src="https://avatars.githubusercontent.com/u/70781465?v=4" width="100;" alt="midsummerred32"/>
+                    <br />
+                    <sub><b>midsummerred32</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/tronikos">
                     <img src="https://avatars.githubusercontent.com/u/9987465?v=4" width="100;" alt="tronikos"/>
                     <br />

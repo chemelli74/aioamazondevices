@@ -14,6 +14,7 @@ from aiohttp import ClientSession
 from aiosignal import Signal
 from anyio import Path
 
+from aioamazondevices.const.devices import SPEAKER_GROUP_FAMILY
 from aioamazondevices.implementation.communication import AlexaCommunicationsHandler
 from aioamazondevices.implementation.device import AmazonDeviceHandler
 from aioamazondevices.implementation.feature import AmazonFeatureHandler
@@ -715,6 +716,10 @@ class AmazonEchoApi:
         provider_id: str,
     ) -> None:
         """Call Alexa.Music.PlaySearchPhrase to play music."""
+        if device.device_family == SPEAKER_GROUP_FAMILY:
+            raise InvalidInputError(
+                "Music playback is not supported for speaker groups"
+            )
         if not (await self._media_handler.music_providers).get(provider_id):
             raise InvalidInputError(
                 f"{provider_id} is not available as a music provider"
@@ -786,8 +791,14 @@ class AmazonEchoApi:
     ) -> None:
         """Call Alexa command per cluster member."""
         for cluster_member in device.device_cluster_members:
+            if not (member := self._device_handler.devices.get(cluster_member)):
+                _LOGGER.debug(
+                    "Skipping cluster member %s: device is not addressable",
+                    cluster_member,
+                )
+                continue
             await self._sequence_handler.send_message(
-                self._device_handler.devices[cluster_member],
+                member,
                 message_type,
                 message_body,
                 music_provider_id,

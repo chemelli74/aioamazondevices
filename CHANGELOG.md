@@ -1,5 +1,29 @@
 # Changelog
 
+## v18.3.1 (2026-12-16)
+
+### Documentation
+
+- Contrib-readme-action has updated readme ([`e7e3b83`](https://github.com/chemelli74/aioamazondevices/commit/e7e3b838fbecf48039e9b34f07906e95efcd6b61))
+
+
+### Bug fixes
+
+- Do not send sequences to unknown cluster members ([`6320418`](https://github.com/chemelli74/aioamazondevices/commit/6320418330000e5c6cf4e06c34aef17655334c71))
+
+
+## v18.3.0 (2026-12-15)
+
+### Documentation
+
+- Contrib-readme-action has updated readme ([`93cee14`](https://github.com/chemelli74/aioamazondevices/commit/93cee1435a3906ed6d4d54895520932d4a26d494))
+
+
+### Features
+
+- Add support for amazon plug gen2 ([`2c189f6`](https://github.com/chemelli74/aioamazondevices/commit/2c189f62d0d86b6ecd38c1ab0fec50ff5386aca2))
+
+
 ## v18.2.1 (2026-12-11)
 
 ### Bug fixes
