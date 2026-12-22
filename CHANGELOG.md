@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.4.1 (2026-12-22)
+
+### Bug fixes
+
+- Use sessions for media state updates ([`31be7ca`](https://github.com/chemelli74/aioamazondevices/commit/31be7ca030ac6b64bdd2e14108624491dcf397eb))
+
+
 ## v18.4.0 (2026-12-21)
 
 ### Features
