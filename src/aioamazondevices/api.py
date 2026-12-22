@@ -159,6 +159,7 @@ class AmazonEchoApi:
         )
 
         self._device_volumes_initialized: bool = False
+        self._media_state_initialized: bool = False
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
@@ -455,6 +456,12 @@ class AmazonEchoApi:
             self._resync_pending = False
             _LOGGER.debug("HTTP2 stream reconnected, resyncing pushed state")
 
+            # Clear this before the awaits below: until the post-reconnect media
+            # sync runs, the cached session membership may be stale (a session
+            # could have moved to another device while disconnected), so any
+            # now-playing push must trigger a full sync before applying.
+            self._media_state_initialized = False
+
             try:
                 await self._resync_sensors()
             except Exception as err:  # noqa: BLE001
@@ -505,8 +512,10 @@ class AmazonEchoApi:
                 await self._handle_volume_change_event(payload)
             case AmazonPushMessage.EqualizerStateChange.value:
                 await self._handle_eq_event_as_history_proxy()
-            case AmazonPushMessage.AudioPlayerState.value:
-                await self._handle_audio_player_state_event()
+            case AmazonPushMessage.MediaSessionsUpdated.value:
+                await self._handle_media_sessions_updated_event()
+            case AmazonPushMessage.NowPlayingUpdated.value:
+                await self._handle_now_playing_updated_event(payload)
             case AmazonPushMessage.ItemChange.value:
                 await self._handle_item_change_event(payload)
             case AmazonPushMessage.DoNotDisturbChange.value:
@@ -580,7 +589,30 @@ class AmazonEchoApi:
         vocal_history = await self._history_handler.get_vocal_history()
         await self._emit_history_event(vocal_history)
 
-    async def _handle_audio_player_state_event(self) -> None:
+    async def _sync_media_state(self) -> None:
+        """Run a full media sync, guarding the initialization flag.
+
+        The flag is set from this sync's own outcome: cleared before the await
+        and only set True once the await completes. If the sync raises or is
+        cancelled the flag is left False, so the next now-playing push runs a
+        full sync before applying its update rather than resolving it against
+        possibly stale device serials.
+
+        Deriving the flag from this call's outcome (rather than setting it True
+        unconditionally after the await) also covers overlapping syncs: an
+        earlier sync that completed with a pre-change snapshot cannot leave the
+        flag True on behalf of a later, failed refresh that was meant to pick
+        up the newer membership.
+        """
+        self._media_state_initialized = False
+        success = False
+        try:
+            await self._media_handler.sync_media_state(self._device_handler.devices)
+            success = True
+        finally:
+            self._media_state_initialized = success
+
+    async def _handle_media_sessions_updated_event(self) -> None:
         if not self._device_handler.devices:
             _LOGGER.debug(
                 "Skipping media state sync for push event because devices "
@@ -588,7 +620,27 @@ class AmazonEchoApi:
             )
             return
 
-        await self._media_handler.sync_media_state(self._device_handler.devices)
+        await self._sync_media_state()
+        await self._emit_media_state_event()
+
+    async def _handle_now_playing_updated_event(self, payload: dict[str, Any]) -> None:
+        if not self._device_handler.devices:
+            _LOGGER.debug(
+                "Skipping media state update for push event because devices "
+                "have not been loaded yet"
+            )
+            return
+
+        # A full sync must succeed before incremental updates can be trusted:
+        # otherwise a stale session cache (e.g. a membership change missed while
+        # disconnected, with the reconnect resync having failed) would resolve
+        # the update against the wrong device serials.
+        if not self._media_state_initialized:
+            await self._sync_media_state()
+
+        await self._media_handler.apply_now_playing_update(
+            payload, self._device_handler.devices
+        )
         await self._emit_media_state_event()
 
     async def _handle_notification_change_event(self) -> None:
@@ -882,7 +934,7 @@ class AmazonEchoApi:
             self._device_volumes_initialized = True
 
         await self._emit_volume_state_event()
-        await self._media_handler.sync_media_state(self._device_handler.devices)
+        await self._sync_media_state()
         await self._emit_media_state_event()
 
     async def _emit_media_state_event(self) -> None:

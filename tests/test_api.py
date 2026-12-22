@@ -68,10 +68,16 @@ async def test_login(api: AmazonEchoApi) -> None:
             id="equalizer",
         ),
         pytest.param(
-            AmazonPushMessage.AudioPlayerState,
-            "_handle_audio_player_state_event",
+            AmazonPushMessage.MediaSessionsUpdated,
+            "_handle_media_sessions_updated_event",
             (),
-            id="audio-player",
+            id="media-sessions-updated",
+        ),
+        pytest.param(
+            AmazonPushMessage.NowPlayingUpdated,
+            "_handle_now_playing_updated_event",
+            (PUSH_PAYLOAD,),
+            id="now-playing-updated",
         ),
         pytest.param(
             AmazonPushMessage.ItemChange,
