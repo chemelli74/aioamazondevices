@@ -597,6 +597,10 @@ class AmazonEchoApi:
             )
             return
 
+        # Clear before the await: if the sync raises, the cached session
+        # membership stays stale, so the flag must be left False to force the
+        # next now-playing push to run a full sync before applying.
+        self._media_state_initialized = False
         await self._media_handler.sync_media_state(self._device_handler.devices)
         self._media_state_initialized = True
         await self._emit_media_state_event()
@@ -913,6 +917,9 @@ class AmazonEchoApi:
             self._device_volumes_initialized = True
 
         await self._emit_volume_state_event()
+        # Clear before the await so a failed sync leaves a stale session cache
+        # guarded: the next now-playing push runs a full sync before applying.
+        self._media_state_initialized = False
         await self._media_handler.sync_media_state(self._device_handler.devices)
         self._media_state_initialized = True
         await self._emit_media_state_event()

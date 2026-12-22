@@ -258,6 +258,50 @@ async def test_now_playing_event_resyncs_when_not_initialized(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("loaded_devices")
+async def test_media_sessions_event_failure_clears_initialized_flag(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed sessions sync leaves the flag cleared so the cache is re-synced.
+
+    The failed fetch keeps the stale session cache in place, so the flag must
+    not stay True: the next now-playing push has to run a full sync before
+    applying the update rather than trusting the stale serials.
+    """
+    # Prime the cache and the flag with a successful sync (session on SERIAL_1).
+    await api._handle_media_sessions_updated_event()
+    primed = bool(api._media_state_initialized)
+    assert primed
+
+    # The next sessions sync fails while the session has moved to SERIAL_2.
+    failing_fetch = AsyncMock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(api._media_handler, "_fetch_media_sessions", failing_fetch)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await api._handle_media_sessions_updated_event()
+
+    after_failure = bool(api._media_state_initialized)
+    assert not after_failure
+
+    # A following now-playing push is not trusted against the stale cache: it
+    # runs a full sync, which now picks up the new membership.
+    recovered_fetch = AsyncMock(
+        return_value=[_session(TEST_SESSION_1, [TEST_SERIAL_2])]
+    )
+    monkeypatch.setattr(api._media_handler, "_fetch_media_sessions", recovered_fetch)
+
+    await api._handle_now_playing_updated_event(
+        _now_playing_event(TEST_SESSION_1, "PLAYING")
+    )
+
+    recovered_fetch.assert_awaited_once()
+    states = await api._media_handler.media_states
+    assert states[TEST_SERIAL_2].player_state == "PLAYING"
+    assert states[TEST_SERIAL_1].player_state is None
+
+
+@pytest.mark.anyio
 async def test_playing_session_takes_priority_over_paused(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
