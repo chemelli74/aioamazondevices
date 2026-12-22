@@ -233,9 +233,8 @@ class AmazonMediaHandler:
 
         Every media player device gets an entry, idle ones an empty state.
         When a device appears in more than one session its highest priority
-        state wins (see ``_state_priority``); ties keep the later session, so
-        among equals the newest session wins. Only serials of known devices
-        are kept.
+        state wins (see ``_state_priority``); on a tie the last session in the
+        response wins. Only serials of known devices are kept.
         """
         states: dict[str, AmazonMediaState] = {
             serial: self._parse_now_playing({})
@@ -293,6 +292,10 @@ class AmazonMediaHandler:
             if session is None or not now_playing:
                 await self._sync_media_state(devices)
                 return
+            # Only the playback state is refreshed here; the session keeps its
+            # device_serials from the last full sync. A now-playing push never
+            # carries membership, so changes to it arrive via
+            # NotifyMediaSessionsUpdated (and the initialization-flag guard).
             session.media_state = self._parse_now_playing(now_playing)
             self._resolve_media_states(devices)
 
