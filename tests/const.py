@@ -19,5 +19,8 @@ TEST_CUSTOMER_ID = "CUSTOMER_ID"
 TEST_DEVICE_TYPE = "A1B2C3"
 TEST_MUSIC_PROVIDER_ID = "AMAZON_MUSIC"
 
+TEST_SESSION_1 = "amzn1.echo-api.session.session-1"
+TEST_SESSION_2 = "amzn1.echo-api.session.session-2"
+
 TEST_CSRF = "csrf-token"
 TEST_ACCESS_TOKEN = "access-token"  # noqa: S105
