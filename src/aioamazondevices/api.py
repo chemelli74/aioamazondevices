@@ -592,14 +592,25 @@ class AmazonEchoApi:
     async def _sync_media_state(self) -> None:
         """Run a full media sync, guarding the initialization flag.
 
-        Clear the flag before the await: if the sync raises, the cached session
-        membership stays stale, so the flag is left False to force the next
-        now-playing push to run a full sync before applying its update rather
-        than resolving it against possibly stale device serials.
+        The flag is set from this sync's own outcome: cleared before the await
+        and only set True once the await completes. If the sync raises or is
+        cancelled the flag is left False, so the next now-playing push runs a
+        full sync before applying its update rather than resolving it against
+        possibly stale device serials.
+
+        Deriving the flag from this call's outcome (rather than setting it True
+        unconditionally after the await) also covers overlapping syncs: an
+        earlier sync that completed with a pre-change snapshot cannot leave the
+        flag True on behalf of a later, failed refresh that was meant to pick
+        up the newer membership.
         """
         self._media_state_initialized = False
-        await self._media_handler.sync_media_state(self._device_handler.devices)
-        self._media_state_initialized = True
+        success = False
+        try:
+            await self._media_handler.sync_media_state(self._device_handler.devices)
+            success = True
+        finally:
+            self._media_state_initialized = success
 
     async def _handle_media_sessions_updated_event(self) -> None:
         if not self._device_handler.devices:

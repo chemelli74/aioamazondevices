@@ -302,6 +302,64 @@ async def test_media_sessions_event_failure_clears_initialized_flag(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("loaded_devices")
+async def test_overlapping_sync_failure_does_not_keep_flag_set(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A completed sync must not leave the flag True for a failed overlapping one.
+
+    Sync A finishes with a pre-change snapshot while sync B -- launched for a
+    later membership change -- is still waiting on the media lock. A setting the
+    flag True must not mask B's failure: once B's refresh fails the flag has to
+    end up False, so the next now-playing push runs a full sync rather than
+    trusting A's stale serials.
+    """
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_success(_device: AmazonDevice) -> list[dict[str, Any]]:
+        # Sync A: a pre-change snapshot that succeeds once released.
+        started.set()
+        await release.wait()
+        return [_session(TEST_SESSION_1, [TEST_SERIAL_1])]
+
+    async def failing(_device: AmazonDevice) -> list[dict[str, Any]]:
+        # Sync B: the refresh meant to pick up the newer membership fails.
+        raise RuntimeError("boom")
+
+    responses = iter((slow_success, failing))
+
+    async def fetch_media_sessions(device: AmazonDevice) -> list[dict[str, Any]]:
+        return await next(responses)(device)
+
+    monkeypatch.setattr(
+        api._media_handler, "_fetch_media_sessions", fetch_media_sessions
+    )
+
+    # Sync A takes the lock and parks mid-fetch.
+    sync_a = asyncio.create_task(api._sync_media_state())
+    await started.wait()
+
+    # Sync B starts, clears the flag, and blocks on the lock behind A.
+    sync_b = asyncio.create_task(api._sync_media_state())
+    await asyncio.sleep(0)
+
+    # A completes and sets the flag True; B then fails under the lock.
+    release.set()
+    await sync_a
+    with pytest.raises(RuntimeError, match="boom"):
+        await sync_b
+
+    # B's failure wins: the flag is cleared even though A succeeded, and the
+    # cache still holds A's pre-change snapshot (so the next push resyncs).
+    assert api._media_state_initialized is False
+    assert api._media_handler.media_sessions[TEST_SESSION_1].device_serials == [
+        TEST_SERIAL_1
+    ]
+
+
+@pytest.mark.anyio
 async def test_playing_session_takes_priority_over_paused(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
