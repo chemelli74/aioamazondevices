@@ -60,7 +60,7 @@ repos:
           - beautifulsoup4==4.15.0
           - h2==4.4.1
           - httpx==0.29.0
-          - langcodes==3.5.1
+          - langcodes==3.5.2
           - multidict==7.3.0
           - meteorjson==3.13.0
           - python-dateutil==4.0.0
