@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotConnect, CannotRetrieveData
 from aioamazondevices.implementation.http2 import AmazonHTTP2Client
 from aioamazondevices.structures import AmazonDevice
 
@@ -42,7 +42,9 @@ class _SyncMocks:
     dnd: AsyncMock = field(default_factory=AsyncMock)
     volumes: AsyncMock = field(default_factory=AsyncMock)
     media: AsyncMock = field(default_factory=AsyncMock)
-    notifications: AsyncMock = field(default_factory=lambda: AsyncMock(return_value={}))
+    notifications: AsyncMock = field(
+        default_factory=lambda: AsyncMock(return_value=({}, {}))
+    )
 
 
 @pytest.fixture
@@ -76,7 +78,9 @@ def synced_api(
     monkeypatch.setattr(api._media_handler, "sync_device_volumes", sync_mocks.volumes)
     monkeypatch.setattr(api._media_handler, "sync_media_state", sync_mocks.media)
     monkeypatch.setattr(
-        api._notification_handler, "get_notifications", sync_mocks.notifications
+        api._notification_handler,
+        "get_notifications",
+        sync_mocks.notifications,
     )
     return api
 
@@ -112,6 +116,52 @@ async def test_start_and_stop_http2_processing(
     await api.stop_http2_processing()
 
     assert api._http2_client is None
+
+
+@pytest.mark.anyio
+async def test_start_http2_processing_clears_stranded_reservation(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting repairs a background reservation a cancelled stop left behind.
+
+    A stop cancelled mid-drain cannot clear the one-waiter slot, which would
+    otherwise make the debounce path discard every push after restart.
+    """
+    api._session_state_data.login_stored_data = {"customer_info": {"home_region": "eu"}}
+    monkeypatch.setattr(AmazonHTTP2Client, "start_processing", AsyncMock())
+    api._notification_background_queued = True
+
+    await api.start_http2_processing(MagicMock())
+
+    assert api._notification_background_queued is False
+
+
+@pytest.mark.anyio
+async def test_start_http2_processing_keeps_live_reservation(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting keeps a reservation a still-pending debounce owner holds.
+
+    A poll can reserve the one-waiter slot while the client is still None; that
+    waiter must keep it, so start repairs only a stranded reservation.
+    """
+    api._session_state_data.login_stored_data = {"customer_info": {"home_region": "eu"}}
+    monkeypatch.setattr(AmazonHTTP2Client, "start_processing", AsyncMock())
+    waiter = asyncio.Event()
+
+    async def wait_for_release() -> None:
+        await waiter.wait()
+
+    owner = asyncio.create_task(wait_for_release())
+    api._notification_background_queued = True
+    api._notification_background_owner = owner
+
+    await api.start_http2_processing(MagicMock())
+
+    assert api._notification_background_queued is True
+
+    waiter.set()
+    await owner
 
 
 @pytest.mark.anyio
@@ -185,6 +235,39 @@ async def test_reconnect_clears_media_init_before_sensor_resync(
 
 
 @pytest.mark.anyio
+async def test_reconnect_resyncs_timers_for_subscribers(
+    synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
+) -> None:
+    """A reconnect refetches timers and sends them to subscribers."""
+    on_timers_event = AsyncMock()
+    synced_api.on_timers_event.append(on_timers_event)
+    synced_api.on_timers_event.freeze()
+
+    await _resync(synced_api)
+
+    sync_mocks.notifications.assert_awaited_once()
+    on_timers_event.assert_awaited_once_with({})
+
+
+@pytest.mark.anyio
+async def test_failed_notification_resync_is_logged(
+    synced_api: AmazonEchoApi,
+    sync_mocks: _SyncMocks,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A notification resync that errors on reconnect is logged, not fatal."""
+    on_notification_event = AsyncMock()
+    synced_api.on_notification_event.append(on_notification_event)
+    synced_api.on_notification_event.freeze()
+    sync_mocks.notifications.side_effect = CannotConnect("Boom")
+
+    await _resync(synced_api)
+
+    assert "sync_notifications after HTTP2 reconnect failed" in caplog.text
+    on_notification_event.assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_reconnect_during_resync_runs_once_more(
     synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
 ) -> None:
@@ -204,6 +287,66 @@ async def test_reconnect_during_resync_runs_once_more(
     await task
 
     assert sync_mocks.dnd.await_args_list == [call(), call()]
+
+
+@pytest.mark.anyio
+async def test_reconnect_subscriber_cancellation_keeps_pending_resync(
+    synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
+) -> None:
+    """A subscriber-origin cancellation does not abandon a pending resync.
+
+    A timer subscriber's own future is cancelled during delivery: gather
+    captures it and _run_notification_sync re-raises it, so the reconnect loop
+    must treat it as non-fatal (this task was not cancelled) and still run the
+    pending pass, so a second reconnect's full resync is not lost.
+    """
+    release = asyncio.Event()
+    sync_mocks.dnd.side_effect = release.wait
+    on_timers_event = AsyncMock(side_effect=[asyncio.CancelledError, None])
+    synced_api.on_timers_event.append(on_timers_event)
+    synced_api.on_timers_event.freeze()
+
+    await synced_api._http2_reconnected_handler()
+    task = synced_api._resync_task
+    await asyncio.sleep(0)
+    await synced_api._http2_reconnected_handler()
+
+    release.set()
+    assert task is not None
+    await task
+
+    assert on_timers_event.await_args_list == [call({}), call({})]
+
+
+@pytest.mark.anyio
+async def test_reconnect_resync_cancelled_by_teardown_propagates(
+    synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
+) -> None:
+    """Cancelling the resync task itself propagates out of the notification sync.
+
+    Teardown cancels this task, so the CancelledError must surface rather than
+    being treated as a subscriber-origin cancellation and swallowed.
+    """
+    reached = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def get_notifications() -> tuple[dict[str, Any], dict[str, Any]]:
+        reached.set()
+        await gate.wait()
+        return {}, {}
+
+    sync_mocks.notifications.side_effect = get_notifications
+    synced_api.on_timers_event.append(AsyncMock())
+    synced_api.on_timers_event.freeze()
+
+    await synced_api._http2_reconnected_handler()
+    task = synced_api._resync_task
+    assert task is not None
+    await reached.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.anyio

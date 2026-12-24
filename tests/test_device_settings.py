@@ -3,6 +3,7 @@
 
 """Tests for applying communication settings to devices."""
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call
@@ -94,7 +95,9 @@ async def test_get_devices_data_skips_poll_after_full_sync(
     )
     monkeypatch.setattr(api, "_resync_sensors", resync_sensors)
     monkeypatch.setattr(
-        api._notification_handler, "get_notifications", AsyncMock(return_value=None)
+        api._notification_handler,
+        "get_notifications",
+        AsyncMock(return_value=({}, {})),
     )
     monkeypatch.setattr(
         api._communication_handler,
@@ -121,20 +124,23 @@ async def test_get_devices_data_skips_poll_after_full_sync(
         pytest.param(True, [call()], id="failed-fetch-retry"),
     ],
 )
-async def test_get_devices_data_retries_failed_notification_sync(
+async def test_get_devices_data_schedules_failed_notification_sync(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
     *,
     resync_required: bool,
     expected: list[Any],
 ) -> None:
-    """A notification sync that failed is retried by the next poll."""
-    get_notifications = AsyncMock(return_value={})
+    """A notification sync that failed is retried by the next poll.
+
+    The poll requests the retry on a detached task rather than awaiting it:
+    notifications reach consumers through their events, so the poll's return
+    value gains nothing by blocking on it.
+    """
+    request_notification_sync = Mock()
     api._notification_resync_required = resync_required
     monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        api._notification_handler, "get_notifications", get_notifications
-    )
+    monkeypatch.setattr(api, "_request_notification_sync", request_notification_sync)
     monkeypatch.setattr(
         api._communication_handler,
         "get_communication_preferences",
@@ -143,5 +149,63 @@ async def test_get_devices_data_retries_failed_notification_sync(
 
     await api.get_devices_data()
 
-    assert get_notifications.await_args_list == expected
-    assert not api._notification_resync_required
+    assert request_notification_sync.call_args_list == expected
+
+
+@pytest.mark.anyio
+async def test_get_devices_data_resync_does_not_block_on_running_sync(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The poll's resync never waits on an in-progress sync, so it can't hang.
+
+    The sync lock is held to model one in progress: the poll only requests a
+    detached sync, so it returns at once rather than awaiting the lock. wait_for
+    turns a regression (awaiting the sync, hence deadlock) into a failure, not a
+    hang.
+    """
+    request_notification_sync = Mock()
+    api._notification_resync_required = True
+    monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=True))
+    monkeypatch.setattr(api, "_request_notification_sync", request_notification_sync)
+    monkeypatch.setattr(
+        api._communication_handler,
+        "get_communication_preferences",
+        AsyncMock(return_value={}),
+    )
+
+    async with api._notification_lock:
+        await asyncio.wait_for(api.get_devices_data(), timeout=1)
+
+    request_notification_sync.assert_called_once_with()
+
+
+@pytest.mark.anyio
+async def test_get_devices_data_keeps_pending_notification_sync(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The poll leaves an already pending sync alone, so it is not starved.
+
+    Requesting a sync cancel-replaces the debounce, so if the poll did so on
+    every tick a burst of polls would keep cancelling the pending one before it
+    fetched. A debounce already pending suppresses the request.
+    """
+    request_notification_sync = Mock()
+    api._notification_resync_required = True
+
+    async def pending() -> None:
+        await asyncio.sleep(0)
+
+    debounce = asyncio.get_running_loop().create_task(pending())
+    api._notification_debounce_task = debounce
+    monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=True))
+    monkeypatch.setattr(api, "_request_notification_sync", request_notification_sync)
+    monkeypatch.setattr(
+        api._communication_handler,
+        "get_communication_preferences",
+        AsyncMock(return_value={}),
+    )
+
+    await api.get_devices_data()
+
+    request_notification_sync.assert_not_called()
+    await debounce
