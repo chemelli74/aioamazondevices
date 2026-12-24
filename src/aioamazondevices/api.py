@@ -5,6 +5,7 @@
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -33,7 +34,12 @@ from .const.metadata import (
     VOLUME_MIN,
 )
 from .const.schedules import NOTIFICATION_DEBOUNCE_DELAY
-from .exceptions import CannotSetFeature, InvalidInputError, NoOnlineDevicesError
+from .exceptions import (
+    CannotRetrieveData,
+    CannotSetFeature,
+    InvalidInputError,
+    NoOnlineDevicesError,
+)
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from .implementation.dnd import AmazonDnDHandler
 from .implementation.history import AmazonHistoryHandler
@@ -56,6 +62,7 @@ from .structures import (
     AmazonSaveDataConfig,
     AmazonSchedule,
     AmazonSequenceType,
+    AmazonTimer,
     AmazonVocalRecord,
     AmazonVolumeState,
 )
@@ -63,6 +70,13 @@ from .utils import _LOGGER, scrub_fields
 
 SETTINGS_FILENAME = "settings.json"
 SETTINGS_DEFAULT_DEVICE = "default_device"
+
+# set to the owning api while it emits notification events, so a subscriber
+# that calls sync_notifications back in -- directly or from a task it spawns,
+# which inherits this context -- is a no-op instead of deadlocking on the lock
+_notification_emitting: ContextVar[object | None] = ContextVar(
+    "aioamazondevices_notification_emitting", default=None
+)
 
 
 class AmazonEchoApi:
@@ -163,13 +177,19 @@ class AmazonEchoApi:
         self._dnd_initialized: bool = False
         self._dnd_lock = asyncio.Lock()
         self._device_volumes_lock = asyncio.Lock()
-        # keeps an older snapshot from reaching subscribers after a newer one
+        # serializes syncs, so independent callers each fetch and emit in turn
+        # rather than overlapping (a re-entrant subscriber call skips it)
         self._notification_lock = asyncio.Lock()
         # the sync still inside its debounce window, and so still cancellable
         self._notification_debounce_task: asyncio.Task[None] | None = None
-        # a debounced sync waiting for the lock, its fetch covers later pushes
-        self._notification_sync_queued: bool = False
-        # strong refs, so a running sync cannot be garbage collected
+        # a background sync queued behind the lock but not yet fetching: bounds
+        # the debounced path to one waiter, as queued syncs all fetch the same
+        # current state (independent sync_notifications callers still serialize)
+        self._notification_background_queued: bool = False
+        # the debounced task that reserved that slot, so a stranded reservation
+        # can be told apart from one a waiter still holds
+        self._notification_background_owner: asyncio.Task[None] | None = None
+        # strong refs, so a detached sync cannot be garbage collected mid-run
         self._notification_tasks: set[asyncio.Task[None]] = set()
         # serializes the daily device refresh with a resync after reconnect,
         # so a resync cannot apply endpoint states of an outdated device list
@@ -193,6 +213,7 @@ class AmazonEchoApi:
         self.on_todo_event = Signal[AmazonListEvent](self)
         self.on_dnd_event = Signal[dict[str, bool]](self)
         self.on_notification_event = Signal[dict[str, dict[str, AmazonSchedule]]](self)
+        self.on_timers_event = Signal[dict[str, list[AmazonTimer]]](self)
         self.on_sensor_event: Signal[()] = Signal(self)
 
     @property
@@ -351,8 +372,13 @@ class AmazonEchoApi:
             await self._resync_sensors()
             sensors_synced = True
 
-        if self._notification_resync_required:
-            await self.sync_notifications()
+        # retry a failed sync on a detached task: results reach consumers via
+        # events, not a return value, so not awaiting keeps the poll from
+        # blocking and safe to call from a subscriber. Skip when a sync is
+        # already pending, so frequent polls don't keep cancelling its debounce
+        # and starve the retry.
+        if self._notification_resync_required and not self._notification_debounce_task:
+            self._request_notification_sync()
 
         # a full sync already fetched every sensor, so polling again straight
         # after only adds an API call that Amazon may rate limit
@@ -393,6 +419,10 @@ class AmazonEchoApi:
         only refreshed by push events.
         """
         if not self._http2_client:
+            # repair a reservation stranded by a cancelled stop, so the debounce
+            # path is not wedged; a waiter that still holds the slot keeps it
+            if not self._background_waiter_is_live():
+                self._notification_background_queued = False
             self._http2_client = AmazonHTTP2Client(
                 http_wrapper=self._http_wrapper,
                 session_state_data=self._session_state_data,
@@ -425,6 +455,7 @@ class AmazonEchoApi:
         # wait, so no sync is still using the session once we return
         await asyncio.gather(*tasks, return_exceptions=True)
         self._notification_debounce_task = None
+        self._notification_background_queued = False
 
         if (resync_task := self._resync_task) and not resync_task.done():
             resync_task.cancel()
@@ -476,17 +507,33 @@ class AmazonEchoApi:
             # triggers the full sync before applying its update
             self._dnd_initialized = False
             self._device_volumes_initialized = False
-            sync_calls = [self.sync_dnd_state, self.sync_media_state]
-            # notification changes are not sent in the push, so only refetch
-            # them for subscribers
-            if self.on_notification_event.frozen:
-                sync_calls.append(self.sync_notifications)
-            for sync_call in sync_calls:
+            for sync_call in (self.sync_dnd_state, self.sync_media_state):
                 try:
                     await sync_call()
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning(
                         "%s after HTTP2 reconnect failed: %s", sync_call.__name__, err
+                    )
+
+            # Notification changes are not in the push, so only refetch when
+            # something subscribes. The lock serializes this after any in-flight
+            # sync, so it fetches afresh rather than relying on one that ran
+            # before the reconnect and may have missed a change.
+            if self.on_notification_event.frozen or self.on_timers_event.frozen:
+                try:
+                    await self._run_notification_sync()
+                except asyncio.CancelledError:
+                    # a subscriber's own future was cancelled, not this task, so
+                    # don't abandon a pending resync; teardown cancels this task
+                    # itself, which still propagates
+                    if (t := asyncio.current_task()) and t.cancelling():
+                        raise
+                    _LOGGER.warning(
+                        "sync_notifications after HTTP2 reconnect was cancelled"
+                    )
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "sync_notifications after HTTP2 reconnect failed: %s", err
                     )
 
             if not self._resync_pending:
@@ -644,40 +691,70 @@ class AmazonEchoApi:
         await self._emit_media_state_event()
 
     async def _handle_notification_change_event(self) -> None:
-        if not self.on_notification_event.frozen:
-            _LOGGER.debug("No notification subscribers, skipping fetch")
+        if not self.on_notification_event.frozen and not self.on_timers_event.frozen:
+            _LOGGER.debug("No notification or timer subscribers, skipping fetch")
             return
-        # Amazon sends a burst of these for a single timer/alarm/reminder change,
-        # so collapse them into one call to the notifications endpoint.
+        self._request_notification_sync()
+
+    def _request_notification_sync(self) -> None:
+        """Request a notifications sync on a detached, debounced task.
+
+        The caller never awaits it, so it never blocks. Amazon bursts a push
+        per change, so a pending request is cancelled and replaced to collapse
+        the burst into one fetch.
+        """
         if self._notification_debounce_task:
             self._notification_debounce_task.cancel()
 
         task = asyncio.create_task(self._debounced_notification_sync())
         self._notification_debounce_task = task
         self._notification_tasks.add(task)
-        task.add_done_callback(self._notification_tasks.discard)
+        task.add_done_callback(self._on_notification_task_done)
+
+    def _on_notification_task_done(self, task: asyncio.Task[None]) -> None:
+        """Drop the finished task and surface any unexpected failure.
+
+        The sync is detached, so nothing awaits it. Expected failures are
+        handled inside it; retrieving the exception logs anything else and
+        avoids asyncio's unretrieved-task warning.
+        """
+        self._notification_tasks.discard(task)
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            _LOGGER.error(
+                "Notification sync task failed unexpectedly: %s", exc, exc_info=exc
+            )
+
+    def _background_waiter_is_live(self) -> bool:
+        """Whether a reserved background sync still holds the one-waiter slot.
+
+        A reservation whose owner finished without releasing it -- cancelled
+        between reserving and acquiring the lock -- is stranded, not live, so
+        the debounce path takes it over rather than dropping work behind it.
+        """
+        owner = self._notification_background_owner
+        return (
+            self._notification_background_queued
+            and owner is not None
+            and not owner.done()
+        )
 
     async def _debounced_notification_sync(self) -> None:
-        """Sync notifications once the push event burst has settled."""
+        """Run one notifications sync once the push event burst has settled."""
         try:
             await asyncio.sleep(NOTIFICATION_DEBOUNCE_DELAY)
         except asyncio.CancelledError:
-            # Superseded by a newer push event
+            # Superseded by a newer request
             return
         self._notification_debounce_task = None
-
-        if self._notification_sync_queued:
+        if self._background_waiter_is_live():
+            # a background sync is already waiting behind the lock; it will
+            # fetch current state for this push too
             return
-        self._notification_sync_queued = True
-        try:
-            await self._notification_lock.acquire()
-        finally:
-            # cleared once fetching, so a push during the fetch queues another
-            self._notification_sync_queued = False
-        try:
-            await self._sync_notifications_locked()
-        finally:
-            self._notification_lock.release()
+        self._notification_background_queued = True
+        self._notification_background_owner = asyncio.current_task()
+        await self._run_notification_sync(owns_reservation=True)
 
     async def _handle_item_change_event(self, payload: dict[str, Any]) -> None:
         list_id = payload.get("listId")
@@ -959,6 +1036,12 @@ class AmazonEchoApi:
             _LOGGER.debug("Emitting notification event to subscribers")
             await self.on_notification_event.send(notifications)
 
+    async def _emit_timers_event(self, timers: dict[str, list[AmazonTimer]]) -> None:
+        """Emit timers event to subscribers."""
+        if self.on_timers_event.frozen:
+            _LOGGER.debug("Emitting timers event to subscribers")
+            await self.on_timers_event.send(timers)
+
     async def _emit_todo_event(self, list_event: AmazonListEvent) -> None:
         """Emit todo event to subscribers."""
         if self.on_todo_event.frozen:
@@ -1017,27 +1100,98 @@ class AmazonEchoApi:
         await self._device_handler.restart_device(device)
 
     async def sync_notifications(self) -> None:
-        """Sync notifications state.
+        """Sync notification state (alarms, reminders and timers) now.
 
-        This will be called at startup to sync alarms, timers and reminders
-        of all devices and can be called later to refresh them.
-        Must not be awaited from an on_notification_event subscriber,
-        as the lock is held while subscribers run.
+        Called at startup to prime state, on a device-list refresh, and after
+        an HTTP2 reconnect. Awaiting it fetches once and delivers both events
+        before returning; a subscriber may call it safely (see
+        _run_notification_sync).
         """
-        async with self._notification_lock:
-            await self._sync_notifications_locked()
+        await self._run_notification_sync()
 
-    async def _sync_notifications_locked(self) -> None:
-        """Fetch and emit notifications, with _notification_lock held."""
-        # set first, so a raised fetch error is retried too
-        self._notification_resync_required = True
-        notifications = await self._notification_handler.get_notifications()
-        if notifications is None:
-            _LOGGER.debug("Notification fetch returned None, skipping update")
+    async def _run_notification_sync(self, *, owns_reservation: bool = False) -> None:
+        """Fetch the notifications endpoint once and emit both events.
+
+        Alarms, reminders and timers share one endpoint, so one fetch feeds
+        both events. The lock serializes independent callers, so each fetches
+        and emits in turn and an older snapshot cannot land after a newer one.
+
+        A subscriber calling back in while its events are emitted -- directly
+        or from a task it spawns -- is a no-op: the sync in progress already
+        delivers current state, and skipping the lock avoids a deadlock. (A
+        task a subscriber spawns inherits that marker for its whole life, so it
+        must not use sync_notifications to drive its own later refreshes. This
+        also covers the get_devices_data retry path: a resync requested from
+        such a task skips the fetch here and relies on a poll from an unmarked
+        context to recover.)
+
+        A failed fetch, or an emit that raises, leaves the resync flag set for
+        the next poll to retry.
+
+        owns_reservation is set only by the debounced push path, which reserves
+        the one background-waiter slot: that caller frees it on acquiring the
+        lock (or here, if it returns re-entrant without fetching), so a push can
+        queue one more and the slot is never stranded. Independent callers must
+        not touch the reservation, or they would release another's slot.
+        """
+        if _notification_emitting.get() is self:
+            _LOGGER.debug(
+                "Skipping notification sync: re-entered during event delivery"
+            )
+            # a reserved caller re-entered without fetching (e.g. its task
+            # inherited the marker): free its slot so it is not stranded
+            if owns_reservation:
+                self._notification_background_queued = False
             return
 
-        self._notification_resync_required = False
-        await self._emit_notification_event(notifications)
+        async with self._notification_lock:
+            if owns_reservation:
+                # the reserved background sync has started fetching: free its
+                # slot so a push arriving during this fetch can queue one more
+                self._notification_background_queued = False
+            # set before the fetch, so any fetch error leaves the resync
+            # pending for the next poll
+            self._notification_resync_required = True
+            try:
+                (
+                    notifications,
+                    timers,
+                ) = await self._notification_handler.get_notifications()
+            except CannotRetrieveData:
+                _LOGGER.warning(
+                    "Failed to obtain notification data. "
+                    "Timers and alarms have not been updated"
+                )
+                return
+
+            # fetch ok: clear before emitting, so a subscriber polling
+            # get_devices_data mid-delivery does not see one pending and loop
+            self._notification_resync_required = False
+            token = _notification_emitting.set(self)
+            try:
+                # deliver both feeds independently, so a notification subscriber
+                # that raises cannot starve timer subscribers, and the reverse
+                results = await asyncio.gather(
+                    self._emit_notification_event(notifications),
+                    self._emit_timers_event(timers),
+                    return_exceptions=True,
+                )
+            except asyncio.CancelledError:
+                # the whole delivery was cancelled, possibly after one feed
+                # applied its snapshot and the other did not: re-arm so a later
+                # poll repairs the split (harmless if this is teardown)
+                self._notification_resync_required = True
+                raise
+            finally:
+                _notification_emitting.reset(token)
+            # BaseException, so a feed cancelled from within (not an outer
+            # cancel, which raises out of the gather above) also counts as
+            # incomplete rather than silently returning normal completion
+            if errors := [r for r in results if isinstance(r, BaseException)]:
+                # a raising or cancelled subscriber leaves delivery incomplete:
+                # retry on the next poll, and surface the first failure
+                self._notification_resync_required = True
+                raise errors[0]
 
     async def sync_dnd_state(self) -> None:
         """Sync Do Not Disturb state for all devices."""
