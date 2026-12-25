@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.5.0 (2026-12-25)
+
+### Features
+
+- Add amazon basics smart plug ([`8561d34`](https://github.com/chemelli74/aioamazondevices/commit/8561d347831b6449dc1c7cb9f4bbc7b3f6c6a246))
+
+
 ## v18.4.1 (2026-12-22)
 
 ### Bug fixes
