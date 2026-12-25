@@ -75,33 +75,40 @@ class AmazonNotificationHandler:
             if item["type"] not in (NOTIFICATION_TASK, NOTIFICATION_REMINDER):
                 continue
 
-            profile = item.get("personProfile") or {}
             assignee = self._parse_person(
-                profile.get("personId"), profile.get("personIdV2")
+                item.get("personProfile"), "personId", "personIdV2"
             )
-            assigner_data = (item.get("assigner") or {}).get("person") or {}
-            assigner = self._parse_person(
-                assigner_data.get("id"), assigner_data.get("idV2")
+            assigner_data = item.get("assigner")
+            assigner = (
+                self._parse_person(assigner_data.get("person"), "id", "idV2")
+                if isinstance(assigner_data, dict)
+                else None
             )
             self._known_persons.update(
                 person for person in (assignee, assigner) if person
             )
-            if item["type"] == NOTIFICATION_TASK:
-                assignees[item["notificationIndex"]] = assignee
+            if item["type"] == NOTIFICATION_TASK and (
+                item_id := item.get("notificationIndex")
+            ):
+                assignees[item_id] = assignee
 
         self._todo_assignees = assignees
 
     def _parse_person(
-        self, account_id: str | None, person_id: str | None
+        self, data: object, account_id_key: str, person_id_key: str
     ) -> AmazonPerson | None:
         """Return the person, None if not in the form used by the Alexa app.
 
         The app shows a task as assigned to everyone, unless it is stored
         with an account id.
         """
-        if not account_id or not person_id:
+        if not isinstance(data, dict):
             return None
-        if not account_id.startswith(ACCOUNT_ID_PREFIX):
+        account_id = data.get(account_id_key)
+        person_id = data.get(person_id_key)
+        if not isinstance(account_id, str) or not isinstance(person_id, str):
+            return None
+        if not person_id or not account_id.startswith(ACCOUNT_ID_PREFIX):
             return None
         return AmazonPerson(account_id=account_id, person_id=person_id)
 
@@ -116,7 +123,7 @@ class AmazonNotificationHandler:
                 item
                 for item in notifications
                 if item["type"] == NOTIFICATION_TASK
-                and item["notificationIndex"] == item_id
+                and item.get("notificationIndex") == item_id
             ),
             None,
         )

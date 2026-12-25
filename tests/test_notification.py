@@ -480,3 +480,30 @@ async def test_set_todo_list_item_assignee_unknown_item(
         await api.set_todo_list_item_assignee("missing", ADULT)
 
     session_request.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"notificationIndex": None}, id="no-item-id"),
+        pytest.param({"personProfile": "unexpected"}, id="invalid-profile"),
+        pytest.param({"personProfile": {"personId": 1}}, id="invalid-person-id"),
+        pytest.param({"assigner": "unexpected"}, id="invalid-assigner"),
+        pytest.param({"assigner": {"person": "unexpected"}}, id="invalid-person"),
+    ],
+)
+async def test_unexpected_task_data_keeps_schedules(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    fields: dict[str, Any],
+) -> None:
+    """Task data that cannot be understood does not affect timers and alarms."""
+    mock_json_response(
+        {"notifications": [_task() | fields, _timer(HOUR_MS, label="tea")]}
+    )
+
+    assert await api._notification_handler.get_notifications() == {
+        TEST_SERIAL_1: {"Timer": AmazonSchedule("Timer", "ON", "tea", _at(28, 13))}
+    }
+    assert api.known_persons == set()
