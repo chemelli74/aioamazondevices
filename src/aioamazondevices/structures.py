@@ -203,6 +203,8 @@ class AmazonPushMessage(StrEnum):
 
     # Notifications
     NotificationChange = "PUSH_NOTIFICATION_CHANGE"
+    # appears to be related to kids profile changes
+    NotificationBadgeChange = "PUSH_NOTIFICATION_BADGE_CHANGE"
 
     # Media
     AudioPlayerState = "PUSH_AUDIO_PLAYER_STATE"
@@ -211,9 +213,11 @@ class AmazonPushMessage(StrEnum):
     MediaChange = "PUSH_MEDIA_CHANGE"
     MediaProgressChange = "PUSH_MEDIA_PROGRESS_CHANGE"
     VolumeChange = "PUSH_VOLUME_CHANGE"
-
     MediaSessionsUpdated = "NotifyMediaSessionsUpdated"
     NowPlayingUpdated = "NotifyNowPlayingUpdated"
+    ContentFocusChange = "PUSH_CONTENT_FOCUS_CHANGE"
+    # sent when playback is moved from one device to another
+    NotifyCastExecutionResult = "NotifyCastExecutionResult"
 
     # Lists
     ItemChange = "PUSH_LIST_ITEM_CHANGE"
