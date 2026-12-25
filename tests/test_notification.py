@@ -124,16 +124,6 @@ def _task(
     }
 
 
-@pytest.fixture
-def ensure_csrf_cookie(
-    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
-) -> AsyncMock:
-    """Replace the CSRF cookie request and return the mock."""
-    ensure_csrf_cookie = AsyncMock()
-    monkeypatch.setattr(api._http_wrapper, "ensure_csrf_cookie", ensure_csrf_cookie)
-    return ensure_csrf_cookie
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("schedule", "expected"),
@@ -451,7 +441,6 @@ async def test_known_persons(
 async def test_set_todo_list_item_assignee(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
-    ensure_csrf_cookie: AsyncMock,
     person: AmazonPerson | None,
     expected_profile: dict[str, Any] | None,
 ) -> None:
@@ -476,7 +465,6 @@ async def test_set_todo_list_item_assignee(
             json_data=True,
         ),
     ]
-    ensure_csrf_cookie.assert_awaited_once()
     assert api.todo_assignees == {"other": None, TEST_ITEM_ID: person}
 
 
@@ -484,7 +472,6 @@ async def test_set_todo_list_item_assignee(
 async def test_set_todo_list_item_assignee_unknown_item(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
-    ensure_csrf_cookie: AsyncMock,
 ) -> None:
     """An item without a matching task is rejected and nothing is written."""
     session_request = mock_json_response({"notifications": [_task()]})
@@ -493,4 +480,3 @@ async def test_set_todo_list_item_assignee_unknown_item(
         await api.set_todo_list_item_assignee("missing", ADULT)
 
     session_request.assert_awaited_once()
-    ensure_csrf_cookie.assert_not_awaited()

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from http import HTTPMethod, HTTPStatus
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import ClientSession, web
@@ -23,7 +23,6 @@ from aioamazondevices.const.http import (
     REFRESH_AUTH_COOKIES,
     URI_CAPABILITIES,
     URI_SIGNIN,
-    URI_WELCOME,
 )
 from aioamazondevices.exceptions import (
     CannotAuthenticate,
@@ -424,33 +423,3 @@ async def test_clear_cookies(api: AmazonEchoApi, client_session: ClientSession) 
 
     assert len(client_session.cookie_jar) == 0
     assert wrapper._csrf_cookie is None
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("csrf_cookie", "expected_requests"),
-    [
-        pytest.param(None, 1, id="missing"),
-        pytest.param(TEST_CSRF, 0, id="already-set"),
-    ],
-)
-async def test_ensure_csrf_cookie(
-    api: AmazonEchoApi,
-    monkeypatch: pytest.MonkeyPatch,
-    csrf_cookie: str | None,
-    expected_requests: int,
-) -> None:
-    """The CSRF cookie is only requested when no response has set it."""
-    wrapper = api._http_wrapper
-    session_request = AsyncMock()
-    monkeypatch.setattr(wrapper, "session_request", session_request)
-    wrapper._csrf_cookie = csrf_cookie
-
-    await wrapper.ensure_csrf_cookie()
-
-    assert session_request.await_args_list == expected_requests * [
-        call(
-            method=HTTPMethod.GET,
-            url=URL.joinpath(api._session_state_data.alexa_website_url, URI_WELCOME),
-        )
-    ]

@@ -137,8 +137,6 @@ class AmazonNotificationHandler:
             else None
         )
 
-        # Amazon rejects the request without the CSRF header
-        await self._http_wrapper.ensure_csrf_cookie()
         await self._http_wrapper.session_request(
             method=HTTPMethod.PUT,
             url=URL.joinpath(

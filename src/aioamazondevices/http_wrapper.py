@@ -40,7 +40,6 @@ from .const.http import (
     URI_CAPABILITIES,
     URI_SIGNIN,
     URI_TOKEN,
-    URI_WELCOME,
 )
 from .exceptions import (
     CannotAuthenticate,
@@ -453,15 +452,6 @@ class AmazonHttpWrapper:
         """Clear session cookies."""
         self._session.cookie_jar.clear()
         await self.clear_csrf_cookie()
-
-    async def ensure_csrf_cookie(self) -> None:
-        """Obtain the CSRF cookie, if no response has set it yet."""
-        if self._csrf_cookie:
-            return
-        await self.session_request(
-            method=HTTPMethod.GET,
-            url=URL.joinpath(self._session_state_data.alexa_website_url, URI_WELCOME),
-        )
 
     async def clear_csrf_cookie(self) -> None:
         """Clear CSRF cookie."""
