@@ -5,7 +5,7 @@
 
 from datetime import datetime, timedelta
 from http import HTTPMethod
-from typing import Any
+from typing import Any, cast
 
 from dateutil.parser import parse
 from dateutil.rrule import rrulestr
@@ -18,15 +18,18 @@ from aioamazondevices.const.schedules import (
     NOTIFICATION_ALARM,
     NOTIFICATION_MUSIC_ALARM,
     NOTIFICATION_REMINDER,
+    NOTIFICATION_TASK,
     NOTIFICATION_TIMER,
     NOTIFICATIONS_SUPPORTED,
     RECURRING_PATTERNS,
     WEEKEND_EXCEPTIONS,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotRetrieveData, InvalidInputError
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
-from aioamazondevices.structures import AmazonSchedule
+from aioamazondevices.structures import AmazonPerson, AmazonSchedule
 from aioamazondevices.utils import _LOGGER
+
+ACCOUNT_ID_PREFIX = "amzn1.account."
 
 
 class AmazonNotificationHandler:
@@ -40,31 +43,133 @@ class AmazonNotificationHandler:
         """Initialize AmazonNotificationHandler class."""
         self._session_state_data = session_state_data
         self._http_wrapper = http_wrapper
+        self._todo_assignees: dict[str, AmazonPerson | None] = {}
+        self._known_persons: set[AmazonPerson] = set()
+
+    @property
+    def todo_assignees(self) -> dict[str, AmazonPerson | None]:
+        """Return the assignee of each to-do task, None meaning everyone."""
+        return self._todo_assignees
+
+    @property
+    def known_persons(self) -> set[AmazonPerson]:
+        """Return the persons seen so far on tasks and reminders."""
+        return self._known_persons
+
+    async def _fetch_notifications(self) -> list[dict[str, Any]]:
+        """Fetch the raw notifications."""
+        _, raw_resp = await self._http_wrapper.session_request(
+            HTTPMethod.GET,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
+            ),
+            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+        )
+        response = await self._http_wrapper.response_to_json(raw_resp, "notifications")
+        return cast("list[dict[str, Any]]", response["notifications"])
+
+    def _update_assignees(self, notifications: list[dict[str, Any]]) -> None:
+        """Update task assignees and known persons from raw notifications."""
+        assignees: dict[str, AmazonPerson | None] = {}
+        for item in notifications:
+            if item["type"] not in (NOTIFICATION_TASK, NOTIFICATION_REMINDER):
+                continue
+
+            profile = item.get("personProfile") or {}
+            assignee = self._parse_person(
+                profile.get("personId"), profile.get("personIdV2")
+            )
+            assigner_data = (item.get("assigner") or {}).get("person") or {}
+            assigner = self._parse_person(
+                assigner_data.get("id"), assigner_data.get("idV2")
+            )
+            self._known_persons.update(
+                person for person in (assignee, assigner) if person
+            )
+            if item["type"] == NOTIFICATION_TASK:
+                assignees[item["notificationIndex"]] = assignee
+
+        self._todo_assignees = assignees
+
+    def _parse_person(
+        self, account_id: str | None, person_id: str | None
+    ) -> AmazonPerson | None:
+        """Return the person, None if not in the form used by the Alexa app.
+
+        The app shows a task as assigned to everyone, unless it is stored
+        with an account id.
+        """
+        if not account_id or not person_id:
+            return None
+        if not account_id.startswith(ACCOUNT_ID_PREFIX):
+            return None
+        return AmazonPerson(account_id=account_id, person_id=person_id)
+
+    async def set_todo_assignee(
+        self, item_id: str, person: AmazonPerson | None
+    ) -> None:
+        """Assign a to-do task to a person, None meaning everyone."""
+        # The whole task is sent back, so start from its current state
+        notifications = await self._fetch_notifications()
+        task = next(
+            (
+                item
+                for item in notifications
+                if item["type"] == NOTIFICATION_TASK
+                and item["notificationIndex"] == item_id
+            ),
+            None,
+        )
+        if task is None:
+            raise InvalidInputError(f"No to-do task found for item {item_id}")
+
+        # Only change the person: Amazon drops the item from the to-do list
+        # when taskMetadata is changed through this endpoint
+        task["personProfile"] = (
+            {
+                "firstName": None,
+                "lastName": None,
+                "personId": person.account_id,
+                "personIdV2": person.person_id,
+                "speakerId": None,
+            }
+            if person
+            else None
+        )
+
+        # Amazon rejects the request without the CSRF header
+        await self._http_wrapper.ensure_csrf_cookie()
+        await self._http_wrapper.session_request(
+            method=HTTPMethod.PUT,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url,
+                URI_NOTIFICATIONS,
+                task["id"],
+            ),
+            input_data=task,
+            json_data=True,
+        )
+        self._update_assignees(notifications)
 
     async def get_notifications(self) -> dict[str, dict[str, AmazonSchedule]] | None:
         """Get all notifications."""
         final_notifications: dict[str, dict[str, AmazonSchedule]] = {}
 
         try:
-            _, raw_resp = await self._http_wrapper.session_request(
-                HTTPMethod.GET,
-                url=URL.joinpath(
-                    self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
-                ),
-                extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
-            )
+            notifications = await self._fetch_notifications()
         except CannotRetrieveData:
             _LOGGER.warning(
                 "Failed to obtain notification data.  Timers and alarms have not been updated"  # noqa: E501
             )
             return None
 
-        notifications = await self._http_wrapper.response_to_json(
-            raw_resp, "notifications"
-        )
+        self._update_assignees(notifications)
 
-        for schedule in notifications["notifications"]:
+        for schedule in notifications:
             schedule_type: str = schedule["type"]
+            if schedule_type == NOTIFICATION_TASK:
+                continue
+
             schedule_device_type = schedule["deviceType"]
             schedule_device_serial = schedule["deviceSerialNumber"]
 
