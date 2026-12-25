@@ -152,6 +152,39 @@ async def test_reconnect_resyncs_notifications_for_subscribers(
 
 
 @pytest.mark.anyio
+async def test_reconnect_clears_media_init_before_sensor_resync(
+    synced_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Media init is cleared before the sensor resync awaits.
+
+    Otherwise a now-playing push arriving during the resync would skip the full
+    sync and resolve against possibly stale session membership.
+    """
+    synced_api._media_state_initialized = True
+
+    in_sensor_resync = asyncio.Event()
+    release = asyncio.Event()
+
+    async def resync_sensors() -> None:
+        in_sensor_resync.set()
+        await release.wait()
+
+    monkeypatch.setattr(synced_api, "_resync_sensors", resync_sensors)
+
+    await synced_api._http2_reconnected_handler()
+    task = synced_api._resync_task
+    assert task is not None
+    await in_sensor_resync.wait()
+
+    # The sensor resync is still awaiting, yet the flag is already cleared, so a
+    # push arriving now would trigger a full media sync before applying.
+    assert not synced_api._media_state_initialized
+
+    release.set()
+    await task
+
+
+@pytest.mark.anyio
 async def test_reconnect_during_resync_runs_once_more(
     synced_api: AmazonEchoApi, sync_mocks: _SyncMocks
 ) -> None:

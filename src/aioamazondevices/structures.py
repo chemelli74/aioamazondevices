@@ -146,7 +146,7 @@ class AmazonMediaControls(StrEnum):
     Shuffle = "ShuffleCommand"
 
 
-@dataclass
+@dataclass(frozen=True)
 class AmazonMediaState:
     """Amazon media state class."""
 
@@ -168,6 +168,20 @@ class AmazonMediaState:
     media_position_updated_at: datetime | None
     media_provider: str | None
     media_provider_url: str | None
+
+
+@dataclass
+class AmazonMediaSession:
+    """Amazon media session class.
+
+    A media session tracked by its ``taskSessionId``. ``device_serials`` holds
+    every device the session plays on, including the serials of cluster members
+    and the group (cluster) serial itself.
+    """
+
+    session_id: str
+    device_serials: list[str]
+    media_state: AmazonMediaState
 
 
 @dataclass

@@ -8,40 +8,40 @@ from .http import AMAZON_DEVICE_TYPE
 SPEAKER_GROUP_FAMILY = "WHA"
 AMAZON_MANUFACTURER = "Amazon"
 
-DEVICE_TYPE_SMART_PLUG_GEN1 = "ANH27KST2WA2G"
-DEVICE_TYPE_SMART_PLUG_GEN2 = "A78UMGU60DBEC"
 DEVICE_TYPE_AQM = "AEZME1X38KDRA"
 DEVICE_TYPE_AUTO_GEN2 = "A13W6HQIHKEN3Z"
+DEVICE_TYPE_BASICS_SMART_PLUG = "A160T7N2ZN9VMR"
 DEVICE_TYPE_CUBE_GEN3 = "A2JKHJ0PX4J3L3"
 DEVICE_TYPE_ECHO_SPOT_GEN1 = "A10A33FOX2NUBK"
 DEVICE_TYPE_GLOW = "A2OV3VSK41OD7X"
+DEVICE_TYPE_SMART_PLUG_GEN1 = "ANH27KST2WA2G"
+DEVICE_TYPE_SMART_PLUG_GEN2 = "A78UMGU60DBEC"
+DEVICE_TYPE_SMART_PLUG_JP = "AAHH7CT8OW5NA"
 DEVICE_TYPE_SPEAKER_GROUP = "A3C9PE6TNYLTCH"
 DEVICE_TYPE_STEREO_PAIR = "AP1F6KUH00XPV"
 DEVICE_TYPE_THERMOSTAT = "A39QOBV8YPBZIY"
 
 ENDPOINT_ONLY_DEVICES: list[str] = [
+    DEVICE_TYPE_AQM,
+    DEVICE_TYPE_BASICS_SMART_PLUG,
+    DEVICE_TYPE_GLOW,
     DEVICE_TYPE_SMART_PLUG_GEN1,
     DEVICE_TYPE_SMART_PLUG_GEN2,
-    DEVICE_TYPE_AQM,
-    DEVICE_TYPE_GLOW,
+    DEVICE_TYPE_SMART_PLUG_JP,
     DEVICE_TYPE_THERMOSTAT,
 ]
 
 DEVICE_TYPES_HARDCODED_METADATA: dict[str, dict[str, str]] = {
-    DEVICE_TYPE_SMART_PLUG_GEN1: {
-        "model": "Smart Plug (1st Gen)",
-        "manufacturer": AMAZON_MANUFACTURER,
-    },
-    DEVICE_TYPE_SMART_PLUG_GEN2: {
-        "model": "Smart Plug (2nd Gen)",
-        "manufacturer": AMAZON_MANUFACTURER,
-    },
     DEVICE_TYPE_AQM: {
         "model": "Air Quality Monitor",
         "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_AUTO_GEN2: {
         "model": "Echo Auto (2nd Generation)",
+        "manufacturer": AMAZON_MANUFACTURER,
+    },
+    DEVICE_TYPE_BASICS_SMART_PLUG: {
+        "model": "Basics Smart Plug",
         "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_CUBE_GEN3: {
@@ -54,6 +54,18 @@ DEVICE_TYPES_HARDCODED_METADATA: dict[str, dict[str, str]] = {
     },
     DEVICE_TYPE_GLOW: {
         "model": "Echo Glow",
+        "manufacturer": AMAZON_MANUFACTURER,
+    },
+    DEVICE_TYPE_SMART_PLUG_GEN1: {
+        "model": "Smart Plug (1st Gen)",
+        "manufacturer": AMAZON_MANUFACTURER,
+    },
+    DEVICE_TYPE_SMART_PLUG_GEN2: {
+        "model": "Smart Plug (2nd Gen)",
+        "manufacturer": AMAZON_MANUFACTURER,
+    },
+    DEVICE_TYPE_SMART_PLUG_JP: {
+        "model": "Smart Plug [JP] (1st Gen)",
         "manufacturer": AMAZON_MANUFACTURER,
     },
     DEVICE_TYPE_SPEAKER_GROUP: {
