@@ -1026,7 +1026,11 @@ class AmazonEchoApi:
     async def set_todo_list_item_assignee(
         self, item_id: str, person: AmazonPerson | None = None
     ) -> None:
-        """Assign a ToDo list item to a person, or to everyone if not given."""
+        """Assign a ToDo list item to a person, or to everyone if not given.
+
+        Must not be awaited from an on_notification_event subscriber,
+        as the lock is held while subscribers run.
+        """
         async with self._notification_lock:
             await self._notification_handler.set_todo_assignee(item_id, person)
 
