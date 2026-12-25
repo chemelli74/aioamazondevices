@@ -3,6 +3,7 @@
 
 """Login module for Amazon devices."""
 
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -19,12 +20,17 @@ from .const.http import (
     AMAZON_APP_VERSION,
     AMAZON_CLIENT_OS,
     AMAZON_DEVICE_TYPE,
+    CODEPAIR_DEFAULT_POLLING_INTERVAL,
+    CODEPAIR_DURATION,
+    CODEPAIR_LENGTH,
     DEFAULT_SITE,
     FE_SITE,
     LIBRARY_APP_NAME,
     REFRESH_ACCESS_TOKEN,
     REFRESH_AUTH_COOKIES,
     URI_CAPABILITIES,
+    URI_CODE,
+    URI_CREATE_CODEPAIR,
     URI_REGISTER,
     URI_SIGNIN,
     URI_USERS_ME,
@@ -32,11 +38,14 @@ from .const.http import (
 )
 from .exceptions import (
     CannotAuthenticate,
+    CannotConnect,
     CannotRegisterDevice,
     MissingCountryError,
+    TemporarilyUnavailable,
     WrongMethod,
 )
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
+from .structures import AmazonCodePair
 from .utils import _LOGGER, obfuscate_email, scrub_fields
 
 
@@ -164,15 +173,9 @@ class AmazonLogin:
             )
         return code
 
-    async def _register_device(
-        self,
-        data: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Register a dummy Alexa device."""
-        authorization_code: str = data["authorization_code"]
-        code_verifier: bytes = data["code_verifier"]
-
-        body = {
+    def _build_register_body(self, auth_data: dict[str, Any]) -> dict[str, Any]:
+        """Build the request payload for device registration."""
+        return {
             "requested_extensions": ["device_info", "customer_info"],
             "cookies": {
                 "website_cookies": [],
@@ -191,14 +194,7 @@ class AmazonLogin:
                 "app_name": LIBRARY_APP_NAME,
                 "software_version": "1",
             },
-            "auth_data": {
-                "use_global_authentication": "true",
-                "client_id": self._build_client_id(),
-                "authorization_code": authorization_code,
-                "code_verifier": code_verifier.decode(),
-                "code_algorithm": "SHA-256",
-                "client_domain": "DeviceLegacy",
-            },
+            "auth_data": auth_data,
             "user_context_map": {"frc": self._http_wrapper.cookies["frc"]},
             "requested_token_type": [
                 "bearer",
@@ -207,6 +203,13 @@ class AmazonLogin:
                 "store_authentication_cookie",
             ],
         }
+
+    async def _register_device_with_auth_data(
+        self,
+        auth_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Register a dummy Alexa device with the given auth_data."""
+        body = self._build_register_body(auth_data)
 
         _, raw_resp = await self._http_wrapper.session_request(
             method=HTTPMethod.POST,
@@ -262,6 +265,24 @@ class AmazonLogin:
         _LOGGER.info("Register device: %s", scrub_fields(login_data))
         return login_data
 
+    async def _register_device(
+        self,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Register a dummy Alexa device."""
+        authorization_code: str = data["authorization_code"]
+        code_verifier: bytes = data["code_verifier"]
+
+        auth_data = {
+            "use_global_authentication": "true",
+            "client_id": self._build_client_id(),
+            "authorization_code": authorization_code,
+            "code_verifier": code_verifier.decode(),
+            "code_algorithm": "SHA-256",
+            "client_domain": "DeviceLegacy",
+        }
+        return await self._register_device_with_auth_data(auth_data)
+
     async def _register_device_capabilities(self) -> None:
         """Register device capabilities."""
         _LOGGER.debug("Device capabilities for HTTP2: started registration")
@@ -286,17 +307,8 @@ class AmazonLogin:
 
         _LOGGER.debug("Device capabilities for HTTP2: completed registration")
 
-    async def login_mode_interactive(self, otp_code: str) -> dict[str, Any]:
-        """Login to Amazon interactively via OTP."""
-        _LOGGER.debug(
-            "Logging-in for %s [otp code: %s]",
-            obfuscate_email(self._session_state_data.login_email),
-            bool(otp_code),
-        )
-
-        device_login_data = await self._login_mode_interactive_oauth(otp_code)
-
-        login_data = await self._register_device(device_login_data)
+    async def _finalize_login(self, login_data: dict[str, Any]) -> dict[str, Any]:
+        """Finish post-registration login setup."""
         self._session_state_data.login_stored_data = login_data
 
         await self._domain_refresh_auth_cookies()
@@ -310,6 +322,111 @@ class AmazonLogin:
         )
 
         return self._session_state_data.login_stored_data
+
+    async def login_mode_interactive(self, otp_code: str) -> dict[str, Any]:
+        """Login to Amazon interactively via OTP."""
+        _LOGGER.debug(
+            "Logging-in for %s [otp code: %s]",
+            obfuscate_email(self._session_state_data.login_email),
+            bool(otp_code),
+        )
+
+        device_login_data = await self._login_mode_interactive_oauth(otp_code)
+
+        login_data = await self._register_device(device_login_data)
+        return await self._finalize_login(login_data)
+
+    async def login_mode_codepair_start(self) -> AmazonCodePair:
+        """Start device-code (codepair) login and return the user code."""
+        _LOGGER.debug("Requesting device-code pair from Amazon")
+
+        body = {
+            "code_data": {
+                "device_serial": self._serial,
+                "device_type": AMAZON_DEVICE_TYPE,
+                "domain": "Device",
+            },
+            "code_properties": {
+                "code_duration": str(CODEPAIR_DURATION),
+                "code_length": str(CODEPAIR_LENGTH),
+            },
+        }
+
+        requested_at = datetime.now(UTC)
+        _, raw_resp = await self._http_wrapper.session_request(
+            method=HTTPMethod.POST,
+            url=URL.joinpath(
+                self._session_state_data.global_amazon_api_url, URI_CREATE_CODEPAIR
+            ),
+            input_data=body,
+            json_data=True,
+        )
+        resp_json = await self._http_wrapper.response_to_json(
+            raw_resp, "create_codepair"
+        )
+
+        public_code = resp_json.get("public_code")
+        private_code = resp_json.get("private_code")
+        if not isinstance(public_code, str) or not isinstance(private_code, str):
+            raise CannotRegisterDevice(
+                "Invalid create/codepair response: missing public_code or private_code"
+            )
+
+        expires_at = requested_at + timedelta(
+            seconds=int(resp_json.get("expires_in", CODEPAIR_DURATION))
+        )
+        polling_interval = int(
+            resp_json.get(
+                "polling_interval_in_seconds", CODEPAIR_DEFAULT_POLLING_INTERVAL
+            )
+        )
+        verification_uri = str(
+            URL.joinpath(self._session_state_data.retail_site_url, URI_CODE)
+        )
+
+        return AmazonCodePair(
+            public_code=public_code,
+            private_code=private_code,
+            verification_uri=verification_uri,
+            expires_at=expires_at,
+            polling_interval=polling_interval,
+        )
+
+    async def login_mode_codepair_complete(
+        self, code_pair: AmazonCodePair
+    ) -> dict[str, Any]:
+        """Poll until the user confirms the codepair and finish device registration."""
+        _LOGGER.debug("Polling Amazon for device-code confirmation")
+
+        auth_data = {
+            "code_pair": {
+                "public_code": code_pair.public_code,
+                "private_code": code_pair.private_code,
+            },
+            "use_global_authentication": "true",
+        }
+
+        while (
+            remaining := (code_pair.expires_at - datetime.now(UTC)).total_seconds()
+        ) > 0:
+            try:
+                login_data = await asyncio.wait_for(
+                    self._register_device_with_auth_data(auth_data),
+                    timeout=remaining,
+                )
+            except (
+                CannotAuthenticate,
+                CannotConnect,
+                TemporarilyUnavailable,
+                TimeoutError,
+            ) as exc:
+                _LOGGER.debug("Device code not confirmed yet: %s", repr(exc))
+                remaining = (code_pair.expires_at - datetime.now(UTC)).total_seconds()
+                await asyncio.sleep(min(code_pair.polling_interval, max(remaining, 0)))
+            else:
+                return await self._finalize_login(login_data)
+
+        raise CannotAuthenticate("Device code expired before confirmation")
 
     async def _login_mode_interactive_oauth(
         self, otp_code: str

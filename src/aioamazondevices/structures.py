@@ -311,3 +311,14 @@ class AmazonDropInStatus(StrEnum):
     ALL = "All"
     HOME = "Home"
     OFF = "Off"
+
+
+@dataclass
+class AmazonCodePair:
+    """Amazon device-code (codepair) login data."""
+
+    public_code: str
+    private_code: str
+    verification_uri: str
+    expires_at: datetime
+    polling_interval: int
