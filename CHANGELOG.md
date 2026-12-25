@@ -1,5 +1,12 @@
 # Changelog
 
+## v18.6.0 (2026-12-25)
+
+### Features
+
+- Add support for japanese amazon smart plug ([`160b010`](https://github.com/chemelli74/aioamazondevices/commit/160b0102de8c4347534dbf0ed1ad23dca766f97d))
+
+
 ## v18.5.0 (2026-12-25)
 
 ### Features
