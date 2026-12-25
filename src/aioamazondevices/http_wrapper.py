@@ -38,9 +38,9 @@ from .const.http import (
     REFRESH_AUTH_COOKIES,
     REQUEST_AGENT,
     URI_CAPABILITIES,
-    URI_LANGUAGE,
     URI_SIGNIN,
     URI_TOKEN,
+    URI_WELCOME,
 )
 from .exceptions import (
     CannotAuthenticate,
@@ -460,7 +460,7 @@ class AmazonHttpWrapper:
             return
         await self.session_request(
             method=HTTPMethod.GET,
-            url=URL.joinpath(self._session_state_data.alexa_website_url, URI_LANGUAGE),
+            url=URL.joinpath(self._session_state_data.alexa_website_url, URI_WELCOME),
         )
 
     async def clear_csrf_cookie(self) -> None:

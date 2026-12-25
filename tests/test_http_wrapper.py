@@ -22,8 +22,8 @@ from aioamazondevices.const.http import (
     REFRESH_ACCESS_TOKEN,
     REFRESH_AUTH_COOKIES,
     URI_CAPABILITIES,
-    URI_LANGUAGE,
     URI_SIGNIN,
+    URI_WELCOME,
 )
 from aioamazondevices.exceptions import (
     CannotAuthenticate,
@@ -451,6 +451,6 @@ async def test_ensure_csrf_cookie(
     assert session_request.await_args_list == expected_requests * [
         call(
             method=HTTPMethod.GET,
-            url=URL.joinpath(api._session_state_data.alexa_website_url, URI_LANGUAGE),
+            url=URL.joinpath(api._session_state_data.alexa_website_url, URI_WELCOME),
         )
     ]
