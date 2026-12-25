@@ -52,6 +52,7 @@ from .structures import (
     AmazonMediaControls,
     AmazonMediaState,
     AmazonMusicProvider,
+    AmazonPerson,
     AmazonPushMessage,
     AmazonSaveDataConfig,
     AmazonSchedule,
@@ -1005,6 +1006,33 @@ class AmazonEchoApi:
     ) -> None:
         """Rename ToDo list item."""
         await self._todo_handler.rename_item(list_id, item_id, new_name, version)
+
+    @property
+    def todo_assignees(self) -> dict[str, AmazonPerson | None]:
+        """Return the assignee by ToDo list item id, None meaning everyone.
+
+        Updated with every notifications sync.
+        """
+        return self._notification_handler.todo_assignees
+
+    @property
+    def known_persons(self) -> set[AmazonPerson]:
+        """Return the household members tasks can be assigned to.
+
+        A person is known once a task or reminder refers to them.
+        """
+        return self._notification_handler.known_persons
+
+    async def set_todo_list_item_assignee(
+        self, item_id: str, person: AmazonPerson | None = None
+    ) -> None:
+        """Assign a ToDo list item to a person, or to everyone if not given.
+
+        Must not be awaited from an on_notification_event subscriber,
+        as the lock is held while subscribers run.
+        """
+        async with self._notification_lock:
+            await self._notification_handler.set_todo_assignee(item_id, person)
 
     async def get_todo_list_items(self, list_id: str) -> dict[str, AmazonListItem]:
         """Return ToDo all list items."""

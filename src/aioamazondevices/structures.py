@@ -291,6 +291,14 @@ class AmazonListItem:
     version: int
 
 
+@dataclass(frozen=True)
+class AmazonPerson:
+    """Amazon household member, as referenced by to-do tasks and reminders."""
+
+    account_id: str  # amzn1.account.*
+    person_id: str  # amzn1.actor.person.did.*
+
+
 class AmazonListEventType(StrEnum):
     """Amazon list event types."""
 
