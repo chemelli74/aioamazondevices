@@ -234,7 +234,8 @@ async def test_parse_next_occurrence_country_weekend(
     but skips Friday where it is part of the weekend.
     """
     monkeypatch.setattr(FrozenDatetime, "frozen", _at(29, 12))
-    api._session_state_data.country_specific_data(f"https://www.amazon.{site}")
+    country_code = site.rsplit(".", maxsplit=1)[-1] if site != "com" else "us"
+    monkeypatch.setattr(api._session_state_data, "_country_code", country_code)
     schedule = {"type": "Alarm", "recurringPattern": pattern, "originalTime": "07:00"}
 
     assert api._notification_handler._parse_next_occurrence(schedule) == expected
