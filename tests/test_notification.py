@@ -487,6 +487,7 @@ async def test_set_todo_list_item_assignee_unknown_item(
     "fields",
     [
         pytest.param({"notificationIndex": None}, id="no-item-id"),
+        pytest.param({"notificationIndex": ["item"]}, id="invalid-item-id"),
         pytest.param({"personProfile": "unexpected"}, id="invalid-profile"),
         pytest.param({"personProfile": {"personId": 1}}, id="invalid-person-id"),
         pytest.param({"assigner": "unexpected"}, id="invalid-assigner"),

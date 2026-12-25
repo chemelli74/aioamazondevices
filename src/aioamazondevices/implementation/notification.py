@@ -87,8 +87,11 @@ class AmazonNotificationHandler:
             self._known_persons.update(
                 person for person in (assignee, assigner) if person
             )
-            if item["type"] == NOTIFICATION_TASK and (
-                item_id := item.get("notificationIndex")
+            item_id = item.get("notificationIndex")
+            if (
+                item["type"] == NOTIFICATION_TASK
+                and isinstance(item_id, str)
+                and item_id
             ):
                 assignees[item_id] = assignee
 
