@@ -7,6 +7,7 @@ from typing import NotRequired, TypedDict
 
 from aioamazondevices.const.devices import (
     DEVICE_TYPE_AQM,
+    DEVICE_TYPE_BASICS_SMART_PLUG,
     DEVICE_TYPE_GLOW,
     DEVICE_TYPE_SMART_PLUG_GEN1,
     DEVICE_TYPE_SMART_PLUG_GEN2,
@@ -257,6 +258,13 @@ SPECIFIC_SENSORS: dict[str, dict[str, dict[str, SpecificSensor]]] = {
         },
     },
     DEVICE_TYPE_SMART_PLUG_GEN2: {
+        "power": {
+            "": {
+                "sensor_key_override": "plug_power",
+            }
+        },
+    },
+    DEVICE_TYPE_BASICS_SMART_PLUG: {
         "power": {
             "": {
                 "sensor_key_override": "plug_power",
