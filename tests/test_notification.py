@@ -3,6 +3,7 @@
 
 """Tests for the Alexa notifications handler."""
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
 from http import HTTPMethod
@@ -17,9 +18,9 @@ from aioamazondevices.const.devices import DEVICE_TYPES_TO_IGNORE
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NOTIFICATIONS
 from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.implementation import notification
-from aioamazondevices.structures import AmazonSchedule
+from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 
-from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
+from .const import FIXTURES_DIR, TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 
 # A Wednesday, so weekday and weekend rules land on different days.
 NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
@@ -74,21 +75,84 @@ def _schedule(
     }
 
 
-def _timer(
-    offset_ms: int,
-    label: str,
-    *,
-    status: str = "ON",
-    device_type: str = TEST_DEVICE_TYPE,
-) -> dict[str, Any]:
-    """Build a timer that fires offset_ms after NOW."""
-    return _schedule(
-        "Timer",
-        label=label,
-        status=status,
-        device_type=device_type,
-        triggerTime=NOW_MS + offset_ms,
+def _timer(offset_ms: int, label: str, **fields: object) -> dict[str, Any]:
+    """Build a timer that fires offset_ms after NOW.
+
+    Extra keyword arguments are raw payload keys that override the defaults,
+    e.g. status, deviceType, deviceSerialNumber, id, originalDurationInMillis,
+    createdDate and remainingTime.
+    """
+    timer = _schedule("Timer", label=label)
+    timer |= {
+        "id": "timer-1",
+        "triggerTime": NOW_MS + offset_ms,
+        "originalDurationInMillis": HOUR_MS,
+        "createdDate": NOW_MS,
+        "remainingTime": 0,
+        **fields,
+    }
+    return timer
+
+
+def _load_notifications(name: str) -> dict[str, Any]:
+    """Load a captured notifications response from tests/fixtures/notifications."""
+    path = FIXTURES_DIR / "notifications" / name
+    data: dict[str, Any] = json.loads(path.read_text())
+    return data
+
+
+async def _get_notifications(
+    api: AmazonEchoApi,
+) -> tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]]:
+    """Fetch notification state (schedules, timers) from one request."""
+    return await api._notification_handler.get_notifications()
+
+
+async def _assert_broken_record_skipped(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    missing: str,
+) -> None:
+    """Assert a record lacking `missing` is skipped, keeping a valid alarm and timer.
+
+    The broken record shares the one response with a valid alarm and a running
+    timer; dropping only the broken one proves neither parser aborts.
+    """
+    broken = _timer(HOUR_MS, label="broken", id="broken")
+    del broken[missing]
+    mock_json_response(
+        {
+            "notifications": [
+                broken,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
     )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
 
 
 @pytest.mark.anyio
@@ -268,13 +332,53 @@ async def test_parse_next_occurrence_unknown_schedule_warns(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"triggerTime": "soon"}, id="non-numeric"),
+        pytest.param({"triggerTime": 10**22}, id="out-of-range"),
+    ],
+)
+async def test_parse_next_occurrence_skips_invalid_timer(
+    api: AmazonEchoApi, trigger: dict[str, Any]
+) -> None:
+    """An ON timer with an unreadable triggerTime has no next occurrence.
+
+    A missing, non-numeric or out-of-range value returns None rather than
+    raising, so one bad timer does not abort the whole notification parse.
+    """
+    schedule = {"type": "Timer", **trigger}
+    assert api._notification_handler._parse_next_occurrence(schedule) is None
+
+
+@pytest.mark.anyio
+async def test_parse_next_occurrence_logs_invalid_id_by_type(
+    api: AmazonEchoApi, debug_logs: pytest.LogCaptureFixture
+) -> None:
+    """A non-string id on a bad-triggerTime timer is logged by type only.
+
+    The id bypasses the JSON response logger's redaction, so a nested value
+    (e.g. an object) must never be formatted into the log.
+    """
+    schedule = {
+        "type": "Timer",
+        "id": {"token": "s3cr3t"},
+        "deviceSerialNumber": TEST_SERIAL_1,
+    }
+    assert api._notification_handler._parse_next_occurrence(schedule) is None
+    assert "dict" in debug_logs.text
+    assert "s3cr3t" not in debug_logs.text
+
+
+@pytest.mark.anyio
 async def test_get_notifications_request(
     api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
 ) -> None:
     """Notifications are requested with a browser user agent."""
     session_request = mock_json_response({"notifications": []})
 
-    assert await api._notification_handler.get_notifications() == {}
+    assert await api._notification_handler.get_notifications() == ({}, {})
 
     session_request.assert_awaited_once_with(
         HTTPMethod.GET,
@@ -284,20 +388,19 @@ async def test_get_notifications_request(
 
 
 @pytest.mark.anyio
-async def test_get_notifications_request_failure_returns_none(
+async def test_get_notifications_request_failure_raises(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failed request returns None, so device notifications are kept."""
+    """A failed request propagates, so the caller can keep the current state."""
     monkeypatch.setattr(
         api._http_wrapper,
         "session_request",
         AsyncMock(side_effect=CannotRetrieveData("boom")),
     )
 
-    assert await api._notification_handler.get_notifications() is None
-    assert "Failed to obtain notification data" in caplog.text
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.get_notifications()
 
 
 @pytest.mark.anyio
@@ -316,7 +419,7 @@ async def test_get_notifications_keeps_next_of_each_type(
                 _timer(
                     HOUR_MS // 2,
                     label="ignored device",
-                    device_type=DEVICE_TYPES_TO_IGNORE[0],
+                    deviceType=DEVICE_TYPES_TO_IGNORE[0],
                 ),
                 _schedule(
                     "MusicAlarm",
@@ -330,7 +433,7 @@ async def test_get_notifications_keeps_next_of_each_type(
         }
     )
 
-    notifications = await api._notification_handler.get_notifications()
+    notifications, _ = await _get_notifications(api)
 
     assert notifications == {
         TEST_SERIAL_1: {
@@ -341,3 +444,565 @@ async def test_get_notifications_keeps_next_of_each_type(
             "Reminder": AmazonSchedule("Reminder", "ON", "", _at(28, 13)),
         },
     }
+
+
+@pytest.mark.anyio
+async def test_timer_without_label_keeps_both_maps(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A running timer with no label is parsed, not aborting the whole response.
+
+    Both maps require a string label, so a missing timerLabel defaults to ""
+    rather than raising and dropping every alarm and timer.
+    """
+    timer = _timer(HOUR_MS, label="")
+    del timer["timerLabel"]
+    mock_json_response({"notifications": [timer]})
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Timer"] == AmazonSchedule(
+        "Timer", "ON", "", _at(28, 13)
+    )
+    assert timers[TEST_SERIAL_1][0].label == ""
+
+
+@pytest.mark.anyio
+async def test_get_timers_returns_running_and_paused(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Every running and paused timer is surfaced, ordered oldest first.
+
+    Fired (OFF) timers and ignored device types are dropped, and timers are
+    grouped by device serial.
+    """
+    mock_json_response(
+        {
+            "notifications": [
+                _timer(HOUR_MS, label="pasta", id="running"),
+                _timer(
+                    0,
+                    label="candle",
+                    status="PAUSED",
+                    id="paused",
+                    originalDurationInMillis=2 * HOUR_MS,
+                    createdDate=NOW_MS - HOUR_MS,
+                    remainingTime=HOUR_MS // 2,
+                ),
+                _timer(-HOUR_MS, label="done", status="OFF", id="off"),
+                _timer(
+                    HOUR_MS,
+                    label="ignored",
+                    id="ignored",
+                    deviceType=DEVICE_TYPES_TO_IGNORE[0],
+                ),
+                _timer(
+                    2 * HOUR_MS,
+                    label="tea",
+                    deviceSerialNumber=TEST_SERIAL_2,
+                    id="other-device",
+                    originalDurationInMillis=2 * HOUR_MS,
+                ),
+            ]
+        }
+    )
+
+    _, timers = await _get_notifications(api)
+
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="paused",
+                status="PAUSED",
+                label="candle",
+                original_duration=2 * 3600,
+                created_at=_at(28, 11),
+                finishes_at=None,
+                remaining_duration=1800,
+            ),
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 13),
+                remaining_duration=None,
+            ),
+        ],
+        TEST_SERIAL_2: [
+            AmazonTimer(
+                id="other-device",
+                status="ON",
+                label="tea",
+                original_duration=2 * 3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_get_timers_without_active_timers_is_empty(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A device with only fired timers produces no entry."""
+    mock_json_response(
+        {"notifications": [_timer(-HOUR_MS, label="done", status="OFF")]}
+    )
+
+    _, timers = await _get_notifications(api)
+    assert timers == {}
+
+
+# ids as they appear in the captured fixtures below
+_RUNNING_ID = "A1B2C3-1234-898de1c2-5805-3b9b-851c-c178b1083889"
+_TWO_MIN_ID = "A1B2C3-1234-951a21d4-7eaa-3651-8b07-f35a41faed09"
+
+
+@pytest.mark.anyio
+async def test_get_timers_from_captured_response(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Parse a trimmed real response with running and paused timers.
+
+    A running 5-minute and a paused 2-minute timer on one device, with a
+    fired timer and an alarm that are both dropped.
+    """
+    mock_json_response(_load_notifications("timers_paused.json"))
+
+    _, timers = await _get_notifications(api)
+
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id=_RUNNING_ID,
+                status="ON",
+                label="",
+                original_duration=300,
+                created_at=datetime(2026, 12, 8, 10, 43, 5, 70000, tzinfo=UTC),
+                finishes_at=datetime(2026, 12, 8, 10, 48, 5, 60000, tzinfo=UTC),
+                remaining_duration=None,
+            ),
+            AmazonTimer(
+                id=_TWO_MIN_ID,
+                status="PAUSED",
+                label="",
+                original_duration=120,
+                created_at=datetime(2026, 12, 8, 10, 43, 57, 979000, tzinfo=UTC),
+                finishes_at=None,
+                remaining_duration=93,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_get_timers_resume_keeps_id(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Resuming a paused timer keeps its id and flips it back to running.
+
+    Captured before (paused) and after (resumed) the resume on a real device.
+    """
+    mock_json_response(_load_notifications("timers_paused.json"))
+    _, before = await _get_notifications(api)
+
+    mock_json_response(_load_notifications("timers_resumed.json"))
+    _, after = await _get_notifications(api)
+
+    two_min_before = before[TEST_SERIAL_1][1]
+    assert two_min_before.id == _TWO_MIN_ID
+    assert two_min_before.status == "PAUSED"
+    assert two_min_before.finishes_at is None
+
+    two_min_after = next(t for t in after[TEST_SERIAL_1] if t.id == _TWO_MIN_ID)
+    assert two_min_after.status == "ON"
+    assert two_min_after.finishes_at == datetime(
+        2026, 12, 8, 10, 46, 5, 660000, tzinfo=UTC
+    )
+    assert two_min_after.remaining_duration is None
+
+
+@pytest.mark.anyio
+async def test_get_notifications_parses_schedules_and_timers(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Both the schedule map and the timer list are parsed from one request."""
+    session_request = mock_json_response(
+        {
+            "notifications": [
+                _timer(HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    result = await api._notification_handler.get_notifications()
+
+    assert result == (
+        {
+            TEST_SERIAL_1: {
+                "Timer": AmazonSchedule("Timer", "ON", "pasta", _at(28, 13)),
+                "Alarm": AmazonSchedule("Alarm", "ON", "wake up", _at(29, 7)),
+            },
+        },
+        {
+            TEST_SERIAL_1: [
+                AmazonTimer(
+                    id="running",
+                    status="ON",
+                    label="pasta",
+                    original_duration=3600,
+                    created_at=_at(28, 12),
+                    finishes_at=_at(28, 13),
+                    remaining_duration=None,
+                ),
+            ],
+        },
+    )
+    session_request.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        pytest.param("id", id="no-id"),
+        pytest.param("createdDate", id="no-created-date"),
+        pytest.param("originalDurationInMillis", id="no-original-duration"),
+    ],
+)
+async def test_malformed_timer_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    missing_field: str,
+) -> None:
+    """A timer missing a timer-only field is skipped, not fatal.
+
+    id, createdDate and originalDurationInMillis are read only by the timer
+    parser, so a record missing one must not drop the alarm, nor the valid
+    timer, parsed from the same response.
+    """
+    malformed = _timer(HOUR_MS, label="broken", id="broken")
+    del malformed[missing_field]
+    mock_json_response(
+        {
+            "notifications": [
+                malformed,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_running_timer_with_non_string_serial_does_not_abort_parse(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A running timer with a non-string serial must not abort the parse.
+
+    The schedule parser runs first and uses the serial as a device key for an
+    ON timer with a future triggerTime, so a non-string serial there must skip
+    only that record rather than withholding the whole response.
+    """
+    broken = _timer(HOUR_MS, label="broken", id="broken")
+    broken["deviceSerialNumber"] = ["x"]
+    mock_json_response(
+        {
+            "notifications": [
+                broken,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_timer_with_non_string_label_is_emitted_without_label(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A non-string timerLabel is normalized to "", keeping the timer.
+
+    AmazonTimer.label is typed str, so a structured provider value is dropped
+    to "" rather than emitted and breaking the declared contract.
+    """
+    timer = _timer(HOUR_MS, label="pasta", id="running")
+    timer["timerLabel"] = {"text": "pasta"}
+    mock_json_response({"notifications": [timer]})
+
+    _, timers = await _get_notifications(api)
+
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 13),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        pytest.param("createdDate", id="created-date"),
+        pytest.param("triggerTime", id="trigger-time"),
+    ],
+)
+async def test_out_of_range_timer_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    bad_field: str,
+) -> None:
+    """A timer with an out-of-range timestamp is skipped, not fatal.
+
+    datetime.fromtimestamp raises OverflowError (OSError on some platforms) for
+    a value beyond its range, so such a createdDate or triggerTime is skipped
+    like any other invalid field, leaving the valid timer and alarm from the
+    same response intact.
+    """
+    broken = _timer(HOUR_MS, label="broken", id="broken")
+    broken[bad_field] = 10**22
+    mock_json_response(
+        {
+            "notifications": [
+                broken,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_timer_without_status_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A record missing status is skipped by both parsers, not fatal.
+
+    status is read while parsing notifications and timers alike, so a record
+    without it is skipped there rather than aborting the whole parse and
+    dropping the valid alarm and timer from the same response.
+    """
+    broken = _timer(HOUR_MS, label="broken", id="broken")
+    del broken["status"]
+    mock_json_response(
+        {
+            "notifications": [
+                broken,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("id", None, id="null-id"),
+        pytest.param("id", 123, id="non-string-id"),
+        pytest.param("deviceSerialNumber", ["x"], id="non-string-serial"),
+    ],
+)
+async def test_timer_with_invalid_id_or_serial_is_skipped(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    field: str,
+    value: object,
+) -> None:
+    """A null/non-string id or a non-string serial skips only that timer.
+
+    Both are read before the timer is built, and the serial also keys the timer
+    map, so an invalid value must skip that record rather than abort the parse
+    and drop the valid timer and alarm from the same response. A paused record
+    exercises the timer parser alone, as the schedule parser skips it.
+    """
+    broken = _timer(HOUR_MS, label="broken", id="broken", status="PAUSED")
+    broken[field] = value
+    mock_json_response(
+        {
+            "notifications": [
+                broken,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_record_without_serial_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """A record missing deviceSerialNumber is skipped by both parsers, not fatal.
+
+    The serial is read while parsing notifications and timers alike, so a
+    record without it is skipped there rather than aborting the whole parse and
+    dropping the valid alarm and timer from the same response.
+    """
+    await _assert_broken_record_skipped(api, mock_json_response, "deviceSerialNumber")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "missing",
+    [
+        pytest.param("type", id="no-type"),
+        pytest.param("deviceType", id="no-device-type"),
+    ],
+)
+async def test_record_without_type_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    missing: str,
+) -> None:
+    """A record missing type or deviceType is skipped by both parsers, not fatal.
+
+    Both are read while parsing notifications and timers alike, so a record
+    without either (which previously raised a KeyError) is skipped rather than
+    aborting the whole parse and dropping the valid alarm and timer from the
+    same response.
+    """
+    await _assert_broken_record_skipped(api, mock_json_response, missing)
