@@ -4,8 +4,8 @@
 """Tests for the Alexa notifications handler."""
 
 import json
-from collections.abc import Callable
-from datetime import UTC, datetime, tzinfo
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta, tzinfo
 from http import HTTPMethod
 from typing import Any
 from unittest.mock import AsyncMock
@@ -16,7 +16,7 @@ from yarl import URL
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import DEVICE_TYPES_TO_IGNORE
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NOTIFICATIONS
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotRetrieveData, InvalidInputError
 from aioamazondevices.implementation import notification
 from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 
@@ -153,6 +153,52 @@ async def _assert_broken_record_skipped(
             ),
         ],
     }
+
+
+# Timers addressable by id, for the timer mutation tests.
+TIMER_ID = f"{TEST_DEVICE_TYPE}-{TEST_SERIAL_1}-timer"
+BROWSER_UA = {"User-Agent": REQUEST_AGENT["Browser"]}
+
+
+def _raw_timer(**overrides: object) -> dict[str, Any]:
+    """Build a raw timer object with an id for the mutation tests.
+
+    Defaults to a running timer with 10 minutes left of a 20-minute run.
+    """
+    return {
+        "id": TIMER_ID,
+        "type": "Timer",
+        "deviceType": TEST_DEVICE_TYPE,
+        "deviceSerialNumber": TEST_SERIAL_1,
+        "timerLabel": "pasta",
+        "status": "ON",
+        "triggerTime": NOW_MS + 10 * 60_000,
+        "remainingTime": 0,
+        "originalDurationInMillis": 20 * 60_000,
+        "createdDate": NOW_MS - 10 * 60_000,
+        **overrides,
+    }
+
+
+RUNNING_TIMER = _raw_timer()
+PAUSED_TIMER = _raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)
+
+# A second, unrelated running timer, for the deletion-suppression tests: it must
+# stay visible while the deleted one is filtered out.
+OTHER_TIMER_ID = f"{TEST_DEVICE_TYPE}-{TEST_SERIAL_1}-other"
+OTHER_TIMER = _raw_timer(id=OTHER_TIMER_ID, timerLabel="eggs")
+
+
+def _timer_ids(timers: dict[str, list[AmazonTimer]]) -> set[str]:
+    """Flatten a timers snapshot to the set of timer ids it lists."""
+    return {timer.id for device_timers in timers.values() for timer in device_timers}
+
+
+def _timer_url(api: AmazonEchoApi) -> URL:
+    """URL of the single timer addressed by TIMER_ID."""
+    return URL.joinpath(
+        api._session_state_data.alexa_website_url, URI_NOTIFICATIONS, TIMER_ID
+    )
 
 
 @pytest.mark.anyio
@@ -986,6 +1032,143 @@ async def test_record_without_serial_is_skipped_keeping_other_data(
 
 
 @pytest.mark.anyio
+async def test_delete_timer_request(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Deleting a timer DELETEs its notification URL, with no prior read."""
+    session_request = mock_json_response({})
+
+    await api._notification_handler.delete_timer(TIMER_ID)
+
+    session_request.assert_awaited_once_with(
+        HTTPMethod.DELETE,
+        url=_timer_url(api),
+        extended_headers=BROWSER_UA,
+    )
+
+
+@pytest.mark.anyio
+async def test_delete_timer_records_pending_before_request_returns(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The id is suppressed from the moment the delete starts, not just after.
+
+    A sync triggered while the DELETE is still in flight must not resurrect the
+    timer, so the id is already in the pending set when the request runs.
+    """
+    handler = api._notification_handler
+    pending_when_called: dict[str, int] = {}
+
+    async def session_request(*_args: object, **_kwargs: object) -> tuple[None, object]:
+        pending_when_called.update(handler._pending_deleted)
+        return None, object()
+
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+
+    await handler.delete_timer(TIMER_ID)
+
+    assert pending_when_called == {TIMER_ID: 0}
+    assert handler._pending_deleted == {TIMER_ID: 0}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_suppressed_until_amazon_drops_it(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A deleted timer is filtered from snapshots until the fetch stops listing it."""
+    mock_json_response({})
+    await api._notification_handler.delete_timer(TIMER_ID)
+
+    # a fetch that still lists the deleted timer alongside a live one hides only it
+    mock_json_response({"notifications": [RUNNING_TIMER, OTHER_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {OTHER_TIMER_ID}
+
+    # once Amazon drops it, suppression clears and the set empties
+    mock_json_response({"notifications": [OTHER_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {OTHER_TIMER_ID}
+    assert api._notification_handler._pending_deleted == {}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_resurfaces_if_delete_never_propagates(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A timer still listed past the window is surfaced again, not hidden forever."""
+    mock_json_response({})
+    await api._notification_handler.delete_timer(TIMER_ID)
+
+    # every fetch keeps listing it: suppressed throughout the window
+    suppressed_fetches = []
+    for _ in range(notification.DELETE_PROPAGATION_FETCHES):
+        mock_json_response({"notifications": [RUNNING_TIMER]})
+        _, timers = await _get_notifications(api)
+        suppressed_fetches.append(_timer_ids(timers))
+    assert suppressed_fetches == [set()] * notification.DELETE_PROPAGATION_FETCHES
+
+    # one fetch past the window: the stuck timer surfaces again and clears
+    mock_json_response({"notifications": [RUNNING_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {TIMER_ID}
+    assert api._notification_handler._pending_deleted == {}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_failed_request_does_not_suppress(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed DELETE leaves nothing suppressed, so a live timer is never hidden."""
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.delete_timer(TIMER_ID)
+
+    assert api._notification_handler._pending_deleted == {}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_failed_retry_keeps_earlier_suppression(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed retry restores suppression an earlier successful delete set up."""
+    api._notification_handler._pending_deleted[TIMER_ID] = 2
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.delete_timer(TIMER_ID)
+
+    assert api._notification_handler._pending_deleted == {TIMER_ID: 2}
+
+
+@pytest.mark.anyio
+async def test_sync_populates_notification_cache(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A sync caches the raw list so mutators can address a timer by id."""
+    mock_json_response({"notifications": [RUNNING_TIMER]})
+
+    await api._notification_handler.get_notifications()
+
+    assert api._notification_handler._raw_notifications == [RUNNING_TIMER]
+
+
+TimerMutation = tuple[
+    dict[str, Any],
+    Callable[["notification.AmazonNotificationHandler"], Awaitable[object]],
+    dict[str, Any],
+]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "missing",
     [
@@ -1006,3 +1189,224 @@ async def test_record_without_type_is_skipped_keeping_other_data(
     same response.
     """
     await _assert_broken_record_skipped(api, mock_json_response, missing)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                RUNNING_TIMER,
+                lambda handler: handler.pause_timer(TIMER_ID),
+                {"status": "PAUSED", "triggerTime": 0, "remainingTime": 600_000},
+            ),
+            id="pause",
+        ),
+        pytest.param(
+            (
+                PAUSED_TIMER,
+                lambda handler: handler.resume_timer(TIMER_ID),
+                {"status": "ON", "triggerTime": 0},
+            ),
+            id="resume",
+        ),
+        pytest.param(
+            (
+                RUNNING_TIMER,
+                lambda handler: handler.change_timer(TIMER_ID, timedelta(minutes=5)),
+                {"status": "ON", "triggerTime": 0, "remainingTime": 900_000},
+            ),
+            id="extend-running",
+        ),
+        pytest.param(
+            (
+                RUNNING_TIMER,
+                lambda handler: handler.change_timer(TIMER_ID, timedelta(minutes=-5)),
+                {"status": "ON", "triggerTime": 0, "remainingTime": 300_000},
+            ),
+            id="reduce-running",
+        ),
+        pytest.param(
+            (
+                RUNNING_TIMER,
+                lambda handler: handler.change_timer(TIMER_ID, timedelta(minutes=-15)),
+                {"status": "ON", "triggerTime": 0, "remainingTime": 1_000},
+            ),
+            id="reduce-floored",
+        ),
+        pytest.param(
+            (
+                PAUSED_TIMER,
+                lambda handler: handler.change_timer(TIMER_ID, timedelta(minutes=5)),
+                {"status": "ON", "triggerTime": 0, "remainingTime": 780_000},
+            ),
+            id="extend-paused",
+        ),
+    ],
+)
+async def test_timer_mutation_puts_cached_object(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    case: TimerMutation,
+) -> None:
+    """Each mutation PUTs the cached object merged with its changes, no re-read."""
+    timer, action, expected_changes = case
+    session_request = mock_json_response({})
+    # a copy, as the mutation reconciles the cached object in place afterwards
+    cached = dict(timer)
+    monkeypatch.setattr(api._notification_handler, "_raw_notifications", [cached])
+    expected_put = {**timer, **expected_changes}
+
+    await action(api._notification_handler)
+
+    session_request.assert_awaited_once_with(
+        HTTPMethod.PUT,
+        url=_timer_url(api),
+        input_data=expected_put,
+        json_data=True,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "action",
+    [
+        pytest.param(lambda handler: handler.pause_timer(TIMER_ID), id="pause"),
+        pytest.param(lambda handler: handler.resume_timer(TIMER_ID), id="resume"),
+        pytest.param(
+            lambda handler: handler.change_timer(TIMER_ID, timedelta(minutes=5)),
+            id="change",
+        ),
+    ],
+)
+async def test_timer_mutation_unknown_id_raises(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    action: Callable[[notification.AmazonNotificationHandler], Awaitable[object]],
+) -> None:
+    """An id absent from the cache raises without issuing any request."""
+    session_request = mock_json_response({})
+    monkeypatch.setattr(
+        api._notification_handler,
+        "_raw_notifications",
+        [_raw_timer(id="some-other-timer")],
+    )
+
+    with pytest.raises(InvalidInputError):
+        await action(api._notification_handler)
+
+    session_request.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_change_timer_twice_stacks_on_reconciled_cache(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second change extends again, as the cache is reconciled after the first.
+
+    Without the reconciliation both calls would read the same cached remaining
+    and send the same value, dropping the second extension.
+    """
+    session_request = mock_json_response({})
+    monkeypatch.setattr(
+        api._notification_handler,
+        "_raw_notifications",
+        [_raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)],
+    )
+
+    await api._notification_handler.change_timer(TIMER_ID, timedelta(minutes=5))
+    await api._notification_handler.change_timer(TIMER_ID, timedelta(minutes=5))
+
+    first, second = session_request.await_args_list
+    assert first.kwargs["input_data"]["remainingTime"] == 13 * 60_000
+    assert second.kwargs["input_data"]["remainingTime"] == 18 * 60_000
+
+
+@pytest.mark.anyio
+async def test_timer_mutation_failed_put_keeps_cache(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed PUT leaves the cached timer unchanged, so a retry is unaffected."""
+    cached = _raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)
+    before = dict(cached)
+    monkeypatch.setattr(api._notification_handler, "_raw_notifications", [cached])
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.change_timer(TIMER_ID, timedelta(minutes=5))
+
+    assert cached == before
+
+
+@pytest.mark.anyio
+async def test_reconcile_anchors_deadline_to_issue_time(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cached deadline counts from when the mutation was issued.
+
+    Reading the response and the save callback can take seconds; counting that
+    towards the deadline would push the cached deadline past Amazon's real one.
+    """
+    cached = _raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)
+    monkeypatch.setattr(api._notification_handler, "_raw_notifications", [cached])
+
+    async def session_request(*_args: object, **_kwargs: object) -> tuple[None, None]:
+        # the request and its response processing "take" five seconds
+        monkeypatch.setattr(FrozenDatetime, "frozen", NOW + timedelta(seconds=5))
+        return None, None
+
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+
+    await api._notification_handler.resume_timer(TIMER_ID)
+
+    # anchored to NOW (issue time) + 8 min, not NOW + 5s + 8 min
+    assert cached["triggerTime"] == NOW_MS + 8 * 60_000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "action",
+    [
+        pytest.param(lambda api: api.delete_timer(TIMER_ID), id="delete"),
+        pytest.param(lambda api: api.pause_timer(TIMER_ID), id="pause"),
+        pytest.param(lambda api: api.resume_timer(TIMER_ID), id="resume"),
+        pytest.param(
+            lambda api: api.change_timer(TIMER_ID, timedelta(minutes=5)), id="change"
+        ),
+    ],
+)
+async def test_timer_mutation_holds_notification_lock(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    action: Callable[[AmazonEchoApi], Awaitable[object]],
+) -> None:
+    """A public timer mutation holds the notification lock across its request.
+
+    The lock also guards every cache-replacing fetch, so holding it for the
+    whole read-modify-write stops a concurrent sync (or another mutation) from
+    swapping the cache mid-change.
+    """
+    locked: dict[str, bool] = {}
+
+    async def session_request(*_args: object, **_kwargs: object) -> tuple[None, None]:
+        locked["during"] = api._notification_lock.locked()
+        return None, None
+
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+    monkeypatch.setattr(
+        api._notification_handler, "_raw_notifications", [dict(RUNNING_TIMER)]
+    )
+
+    await action(api)
+
+    assert locked["during"] is True
+    assert not api._notification_lock.locked()
