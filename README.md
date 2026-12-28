@@ -192,6 +192,13 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/d
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/mnhr">
+                    <img src="https://avatars.githubusercontent.com/u/6426532?v=4" width="100;" alt="mnhr"/>
+                    <br />
+                    <sub><b>Owada Munehiro</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/stefan-schweiger">
                     <img src="https://avatars.githubusercontent.com/u/3532342?v=4" width="100;" alt="stefan-schweiger"/>
                     <br />
@@ -219,6 +226,8 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/d
                     <sub><b>midsummerred32</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/tronikos">
                     <img src="https://avatars.githubusercontent.com/u/9987465?v=4" width="100;" alt="tronikos"/>
