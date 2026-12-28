@@ -1365,6 +1365,34 @@ async def test_change_timer_twice_stacks_on_reconciled_cache(
 
 
 @pytest.mark.anyio
+async def test_resume_timer_twice_keeps_remaining(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redundant resume re-arms with the time left, not a zeroed cache.
+
+    Two callers racing the same paused snapshot both resume it. The first
+    reconciles the cache to running with remainingTime cleared to 0, so the
+    second must send the time still left rather than that 0, which would re-arm
+    the timer with no time remaining.
+    """
+    session_request = mock_json_response({})
+    monkeypatch.setattr(
+        api._notification_handler,
+        "_raw_notifications",
+        [_raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)],
+    )
+
+    await api._notification_handler.resume_timer(TIMER_ID)
+    await api._notification_handler.resume_timer(TIMER_ID)
+
+    first, second = session_request.await_args_list
+    assert first.kwargs["input_data"]["remainingTime"] == 8 * 60_000
+    assert second.kwargs["input_data"]["remainingTime"] == 8 * 60_000
+
+
+@pytest.mark.anyio
 async def test_timer_mutation_failed_put_keeps_cache(
     api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1385,19 +1413,20 @@ async def test_timer_mutation_failed_put_keeps_cache(
 
 
 @pytest.mark.anyio
-async def test_reconcile_anchors_deadline_to_issue_time(
+async def test_reconcile_anchors_deadline_to_put_completion(
     api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The cached deadline counts from when the mutation was issued.
+    """The cached deadline counts from when the PUT completes, not when issued.
 
-    Reading the response and the save callback can take seconds; counting that
-    towards the deadline would push the cached deadline past Amazon's real one.
+    Amazon recomputes the real deadline from when it accepts the request, so a
+    retry's back-off must count towards the deadline; anchoring to issue time
+    would leave the cache early and later shorten the timer on the next change.
     """
     cached = _raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)
     monkeypatch.setattr(api._notification_handler, "_raw_notifications", [cached])
 
     async def session_request(*_args: object, **_kwargs: object) -> tuple[None, None]:
-        # the request and its response processing "take" five seconds
+        # the PUT retries, so its back-off "takes" five seconds before it lands
         monkeypatch.setattr(FrozenDatetime, "frozen", NOW + timedelta(seconds=5))
         return None, None
 
@@ -1405,8 +1434,8 @@ async def test_reconcile_anchors_deadline_to_issue_time(
 
     await api._notification_handler.resume_timer(TIMER_ID)
 
-    # anchored to NOW (issue time) + 8 min, not NOW + 5s + 8 min
-    assert cached["triggerTime"] == NOW_MS + 8 * 60_000
+    # anchored to PUT completion (NOW + 5s) + 8 min, not the issue time NOW
+    assert cached["triggerTime"] == NOW_MS + 5_000 + 8 * 60_000
 
 
 @pytest.mark.anyio

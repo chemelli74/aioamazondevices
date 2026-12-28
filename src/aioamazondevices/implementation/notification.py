@@ -350,7 +350,7 @@ class AmazonNotificationHandler:
         return int(notification.get("remainingTime") or 0)
 
     def _reconcile_running(
-        self, notification: dict[str, Any], remaining_ms: int, issued_ms: int
+        self, notification: dict[str, Any], remaining_ms: int, applied_ms: int
     ) -> None:
         """Update the cached timer to a running state with an absolute deadline.
 
@@ -359,16 +359,15 @@ class AmazonNotificationHandler:
         ``triggerTime`` so a second mutation before the next sync still counts
         down the elapsed time instead of recomputing from a frozen remaining.
 
-        The deadline is anchored to ``issued_ms``, the time the mutation was
-        issued (when ``remaining_ms`` was measured), not the time this runs:
-        reading the response and awaiting the save callback can take seconds,
-        and counting that towards the deadline would push the cached deadline
-        past Amazon's real one.
+        The deadline is anchored to ``applied_ms``, captured right after the PUT
+        completes: Amazon recomputes the real deadline from when it accepts the
+        request, so anchoring to the completed PUT (after any retry back-off)
+        keeps the cache in step rather than running early by the request time.
         """
         notification.update(
             {
                 "status": TIMER_STATUS_RUNNING,
-                "triggerTime": issued_ms + remaining_ms,
+                "triggerTime": applied_ms + remaining_ms,
                 "remainingTime": 0,
             }
         )
@@ -434,18 +433,29 @@ class AmazonNotificationHandler:
         """Resume a paused timer.
 
         Inverse of :meth:`pause_timer`: ``status`` returns to ``ON`` while
-        ``triggerTime`` stays ``0`` and the paused ``remainingTime`` is kept.
+        ``triggerTime`` stays ``0`` and ``remainingTime`` holds the time left.
         Amazon recomputes the real trigger time from the remaining time. Pass
         the id of a paused timer. The result is delivered on the next push.
+
+        ``remainingTime`` is sent explicitly rather than left to the cached
+        record, so a redundant resume (e.g. two callers racing the same paused
+        snapshot) re-arms with the time still left instead of the zero a prior
+        resume already wrote to the cache.
         """
         notification = self._cached_notification(timer_id)
         remaining = self._timer_remaining_ms(notification)
-        issued_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
         await self._put_notification(
             notification,
-            {"status": TIMER_STATUS_RUNNING, "triggerTime": 0},
+            {
+                "status": TIMER_STATUS_RUNNING,
+                "triggerTime": 0,
+                "remainingTime": remaining,
+            },
         )
-        self._reconcile_running(notification, remaining, issued_ms)
+        # anchor after the PUT completes, so retry back-off does not leave the
+        # cached deadline early (Amazon recomputes from when it accepts)
+        applied_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        self._reconcile_running(notification, remaining, applied_ms)
 
     async def change_timer(self, timer_id: str, delta: timedelta) -> None:
         """Add (or, with a negative delta, subtract) time on a timer.
@@ -466,7 +476,6 @@ class AmazonNotificationHandler:
         new_remaining = max(
             MIN_TIMER_REMAINING_MS, self._timer_remaining_ms(notification) + delta_ms
         )
-        issued_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
         await self._put_notification(
             notification,
             {
@@ -475,7 +484,10 @@ class AmazonNotificationHandler:
                 "remainingTime": new_remaining,
             },
         )
-        self._reconcile_running(notification, new_remaining, issued_ms)
+        # anchor after the PUT completes, so retry back-off does not leave the
+        # cached deadline early (Amazon recomputes from when it accepts)
+        applied_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        self._reconcile_running(notification, new_remaining, applied_ms)
 
     def _parse_next_occurrence(
         self,
