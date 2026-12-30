@@ -269,8 +269,6 @@ async def main() -> None:
 
     api = AmazonEchoApi(
         client_session=client_session,
-        login_email=args.email,
-        login_password=args.password,
         login_data=login_data_stored,
         save_data=AmazonSaveDataConfig(
             path=save_path,
@@ -289,7 +287,9 @@ async def main() -> None:
                 login_data = await api.login.login_mode_stored_data()
             else:
                 login_data = await api.login.login_mode_interactive(
-                    args.otp_code or input("OTP Code: ")
+                    args.email,
+                    args.password,
+                    args.otp_code or input("OTP Code: "),
                 )
                 await save_to_file(save_path, login_data, "login_data")
         except CannotAuthenticate:

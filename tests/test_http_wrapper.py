@@ -31,7 +31,7 @@ from aioamazondevices.exceptions import (
 )
 from aioamazondevices.structures import AmazonSaveDataConfig
 
-from .const import TEST_ACCESS_TOKEN, TEST_CSRF, TEST_EMAIL, TEST_PASSWORD
+from .const import TEST_ACCESS_TOKEN, TEST_CSRF
 
 TEST_SESSION_TOKEN = "session-token-value"  # noqa: S105
 TEST_REFRESH_TOKEN = "refresh-token"  # noqa: S105
@@ -232,8 +232,6 @@ async def test_logged_in_cookies_set_for_both_domains(
     """Once logged in outside the US, website cookies are set for amazon.com too."""
     api = AmazonEchoApi(
         client_session,
-        TEST_EMAIL,
-        TEST_PASSWORD,
         save_data=AmazonSaveDataConfig(path=tmp_path),
         login_data={
             "site": "https://www.amazon.it",
@@ -314,8 +312,6 @@ async def test_save_data_callback(
     callback = AsyncMock()
     api = AmazonEchoApi(
         client_session,
-        TEST_EMAIL,
-        TEST_PASSWORD,
         save_data=AmazonSaveDataConfig(path=tmp_path, callback=callback),
     )
     url = server.make_url("/body").with_query(text="hello", content_type="text/plain")

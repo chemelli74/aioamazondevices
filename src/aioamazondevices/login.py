@@ -167,6 +167,7 @@ class AmazonLogin:
     async def _register_device(
         self,
         data: dict[str, Any],
+        email: str,
     ) -> dict[str, Any]:
         """Register a dummy Alexa device."""
         authorization_code: str = data["authorization_code"]
@@ -222,7 +223,7 @@ class AmazonLogin:
             msg = resp_json["response"]["error"]["message"]
             _LOGGER.error(
                 "Cannot register device for %s: %s",
-                obfuscate_email(self._session_state_data.login_email),
+                obfuscate_email(email),
                 msg,
             )
             raise CannotRegisterDevice(
@@ -286,17 +287,21 @@ class AmazonLogin:
 
         _LOGGER.debug("Device capabilities for HTTP2: completed registration")
 
-    async def login_mode_interactive(self, otp_code: str) -> dict[str, Any]:
+    async def login_mode_interactive(
+        self, email: str, password: str, otp_code: str
+    ) -> dict[str, Any]:
         """Login to Amazon interactively via OTP."""
         _LOGGER.debug(
             "Logging-in for %s [otp code: %s]",
-            obfuscate_email(self._session_state_data.login_email),
+            obfuscate_email(email),
             bool(otp_code),
         )
 
-        device_login_data = await self._login_mode_interactive_oauth(otp_code)
+        device_login_data = await self._login_mode_interactive_oauth(
+            email, password, otp_code
+        )
 
-        login_data = await self._register_device(device_login_data)
+        login_data = await self._register_device(device_login_data, email)
         self._session_state_data.login_stored_data = login_data
 
         await self._domain_refresh_auth_cookies()
@@ -312,11 +317,11 @@ class AmazonLogin:
         return self._session_state_data.login_stored_data
 
     async def _login_mode_interactive_oauth(
-        self, otp_code: str
+        self, email: str, password: str, otp_code: str
     ) -> dict[str, str | bytes]:
         """Login interactive via oauth URL."""
         code_verifier = self._create_code_verifier()
-        login_url, login_soup = await self._oauth_login(code_verifier)
+        login_url, login_soup = await self._oauth_login(email, password, code_verifier)
 
         # appears that if users in Japan login with english set as language
         # in OAuth URL, they get a captcha challenge.
@@ -324,7 +329,7 @@ class AmazonLogin:
         if login_soup.find("form", id="cvf-aamation-challenge-form"):
             _LOGGER.debug("Captcha challenge found, retrying with Japanese")
             login_url, login_soup = await self._oauth_login(
-                code_verifier, registration_language="ja_JP"
+                email, password, code_verifier, registration_language="ja_JP"
             )
 
         if not login_soup.find("input", id="auth-mfa-otpcode"):
@@ -366,7 +371,11 @@ class AmazonLogin:
         }
 
     async def _oauth_login(
-        self, code_verifier: bytes, registration_language: str = "en-US"
+        self,
+        email: str,
+        password: str,
+        code_verifier: bytes,
+        registration_language: str = "en-US",
     ) -> tuple[URL, BeautifulSoup]:
         client_id = self._build_client_id()
 
@@ -382,8 +391,8 @@ class AmazonLogin:
 
         # Email and password are now collected on separate pages
         for field, value in (
-            ("email", self._session_state_data.login_email),
-            ("password", self._session_state_data.login_password),
+            ("email", email),
+            ("password", password),
         ):
             # Stop if Amazon returned a different page (captcha, verification...)
             if not login_soup.find("input", {"name": field}):
@@ -415,10 +424,7 @@ class AmazonLogin:
             )
             raise WrongMethod
 
-        _LOGGER.debug(
-            "Logging-in for %s with stored data",
-            obfuscate_email(self._session_state_data.login_email),
-        )
+        _LOGGER.debug("Logging-in with stored data")
 
         if not self._session_state_data.account_customer_id:
             await self.obtain_account_customer_id()

@@ -31,6 +31,7 @@ from .const.http import (
     ARRAY_WRAPPER,
     CSRF_COOKIE,
     DEFAULT_HEADERS,
+    DEFAULT_SITE,
     HTTP_CONTENT_TYPE_JSON,
     HTTP_ERROR_199,
     HTTP_ERROR_299,
@@ -55,16 +56,14 @@ class AmazonSessionStateData:
 
     def __init__(
         self,
-        login_site: str,
-        login_email: str,
-        login_password: str,
         login_data: dict[str, Any] | None = None,
     ) -> None:
         """Init state class."""
-        self._login_email: str = login_email
-        self._login_password: str = login_password
         self._login_stored_data: dict[str, Any] = login_data or {}
-        self.country_specific_data(login_site)
+        # Use the site from a previous login, otherwise the default (US)
+        site = self._login_stored_data.get("site", DEFAULT_SITE)
+        _LOGGER.debug("Using site: %s", site)
+        self.country_specific_data(site)
 
     @property
     def country_code(self) -> str:
@@ -100,16 +99,6 @@ class AmazonSessionStateData:
     def language(self) -> str:
         """Return language."""
         return self._language
-
-    @property
-    def login_email(self) -> str:
-        """Return login email."""
-        return self._login_email
-
-    @property
-    def login_password(self) -> str:
-        """Return login password."""
-        return self._login_password
 
     @property
     def login_stored_data(self) -> dict[str, Any]:

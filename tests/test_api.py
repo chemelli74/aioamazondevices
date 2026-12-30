@@ -21,7 +21,7 @@ from aioamazondevices.structures import (
     AmazonSaveDataConfig,
 )
 
-from .const import TEST_EMAIL, TEST_PASSWORD, TEST_SERIAL_1
+from .const import TEST_SERIAL_1
 
 PUSH_PAYLOAD = {"key": "value"}
 
@@ -33,8 +33,6 @@ async def test_domain_from_login_site(
     """The domain comes from the site stored with the previous login."""
     api = AmazonEchoApi(
         client_session,
-        TEST_EMAIL,
-        TEST_PASSWORD,
         save_data=AmazonSaveDataConfig(path=tmp_path),
         login_data={
             "site": "https://www.amazon.it",

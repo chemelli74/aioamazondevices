@@ -217,7 +217,9 @@ async def test_login_interactive_oauth(
     )
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
-    result = await login._login_mode_interactive_oauth("123456")
+    result = await login._login_mode_interactive_oauth(
+        TEST_EMAIL, TEST_PASSWORD, "123456"
+    )
 
     assert result["authorization_code"] == "AN1"
     _, email, password, otp = session_request.await_args_list
@@ -248,7 +250,7 @@ async def test_login_interactive_oauth_wrong_email(
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
     with pytest.raises(CannotAuthenticate, match="No account found"):
-        await login._login_mode_interactive_oauth("123456")
+        await login._login_mode_interactive_oauth(TEST_EMAIL, TEST_PASSWORD, "123456")
 
     # The last request made was the email submission
     assert "email" in session_request.await_args_list[-1].kwargs["input_data"]
@@ -282,7 +284,7 @@ async def test_login_interactive_oauth_no_code(
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
     with pytest.raises(CannotAuthenticate, match=match):
-        await login._login_mode_interactive_oauth("123456")
+        await login._login_mode_interactive_oauth(TEST_EMAIL, TEST_PASSWORD, "123456")
 
 
 @pytest.mark.anyio
@@ -306,7 +308,7 @@ async def test_login_interactive_oauth_unexpected_page(
     with pytest.raises(
         CannotAuthenticate, match="Unexpected login page 'Verify it's you'"
     ):
-        await login._login_mode_interactive_oauth("123456")
+        await login._login_mode_interactive_oauth(TEST_EMAIL, TEST_PASSWORD, "123456")
 
     _, email = session_request.await_args_list
     assert "password" not in email.kwargs["input_data"]
@@ -331,7 +333,9 @@ async def test_login_interactive_oauth_code_with_warning(
     )
     monkeypatch.setattr(login._http_wrapper, "session_request", session_request)
 
-    result = await login._login_mode_interactive_oauth("123456")
+    result = await login._login_mode_interactive_oauth(
+        TEST_EMAIL, TEST_PASSWORD, "123456"
+    )
 
     assert result["authorization_code"] == "AN1"
 
@@ -444,7 +448,7 @@ async def test_register_device(
     login = api._login
     before = datetime.now(UTC).timestamp()
 
-    login_data = await login._register_device(OAUTH_DATA)
+    login_data = await login._register_device(OAUTH_DATA, TEST_EMAIL)
 
     expires = login_data.pop("expires")
     assert before + 3600 <= expires <= datetime.now(UTC).timestamp() + 3600
@@ -484,7 +488,7 @@ async def test_register_device_failure_raises(
     with pytest.raises(
         CannotRegisterDevice, match="Bad Request: Invalid authorization code"
     ):
-        await api._login._register_device(OAUTH_DATA)
+        await api._login._register_device(OAUTH_DATA, TEST_EMAIL)
 
 
 @pytest.mark.anyio
@@ -541,11 +545,11 @@ async def test_login_interactive_runs_each_step(
         monkeypatch.setattr(login, name, mock)
         steps.attach_mock(mock, name)
 
-    login_data = await login.login_mode_interactive("123456")
+    login_data = await login.login_mode_interactive(TEST_EMAIL, TEST_PASSWORD, "123456")
 
     assert steps.mock_calls == [
-        call._login_mode_interactive_oauth("123456"),
-        call._register_device(OAUTH_DATA),
+        call._login_mode_interactive_oauth(TEST_EMAIL, TEST_PASSWORD, "123456"),
+        call._register_device(OAUTH_DATA, TEST_EMAIL),
         call._domain_refresh_auth_cookies(),
         call._register_device_capabilities(),
         call.obtain_account_customer_id(),
@@ -579,7 +583,9 @@ async def test_login_interactive_oauth_retries_captcha_in_japanese(
         AsyncMock(return_value=_page("", AUTH_CODE_URL)),
     )
 
-    result = await login._login_mode_interactive_oauth("123456")
+    result = await login._login_mode_interactive_oauth(
+        TEST_EMAIL, TEST_PASSWORD, "123456"
+    )
 
     assert result["authorization_code"] == "AN1"
     first, retry = oauth_login.await_args_list

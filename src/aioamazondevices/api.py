@@ -24,9 +24,6 @@ from aioamazondevices.implementation.sensor import AmazonSensorHandler
 from aioamazondevices.implementation.todo import AmazonToDoHandler
 
 from . import __version__
-from .const.http import (
-    DEFAULT_SITE,
-)
 from .const.metadata import (
     ALEXA_INFO_SKILLS,
     VOLUME_MAX,
@@ -71,8 +68,6 @@ class AmazonEchoApi:
     def __init__(
         self,
         client_session: ClientSession,
-        login_email: str,
-        login_password: str,
         *,
         save_data: AmazonSaveDataConfig,
         login_data: dict[str, Any] | None = None,
@@ -83,13 +78,7 @@ class AmazonEchoApi:
         self._settings_file = Path(save_data.path, SETTINGS_FILENAME)
         self._default_device_serial: str = ""
 
-        # Check if there is a previous login, otherwise use default (US)
-        site = login_data.get("site", DEFAULT_SITE) if login_data else DEFAULT_SITE
-        _LOGGER.debug("Using site: %s", site)
-
-        self._session_state_data = AmazonSessionStateData(
-            site, login_email, login_password, login_data
-        )
+        self._session_state_data = AmazonSessionStateData(login_data)
 
         self._http_wrapper = AmazonHttpWrapper(
             client_session,

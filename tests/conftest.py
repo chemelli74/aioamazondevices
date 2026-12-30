@@ -26,8 +26,6 @@ from .const import (
     TEST_ACCESS_TOKEN,
     TEST_CUSTOMER_ID,
     TEST_DEVICE_TYPE,
-    TEST_EMAIL,
-    TEST_PASSWORD,
     TEST_SERIAL_1,
     TEST_SERIAL_2,
     TEST_SERIAL_GROUP,
@@ -54,8 +52,6 @@ def api(client_session: ClientSession, tmp_path: Path) -> AmazonEchoApi:
     """Build an AmazonEchoApi backed by a temp settings directory."""
     return AmazonEchoApi(
         client_session,
-        TEST_EMAIL,
-        TEST_PASSWORD,
         save_data=AmazonSaveDataConfig(path=tmp_path),
     )
 
