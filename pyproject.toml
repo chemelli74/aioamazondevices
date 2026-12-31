@@ -25,7 +25,7 @@ dependencies = [
 "anyio (>=4.16.0)",
 "beautifulsoup4 (>=4.15.0)",
 "httpx[http2] (>=0.28.1)",
-"langcodes (>=3.5.1)",
+"langcodes (>=3.5.2)",
 "meteorjson (>=3.13.0,<4)",
 "python-dateutil (>=2.9.0.post0)",
 ]
