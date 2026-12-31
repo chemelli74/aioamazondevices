@@ -1,5 +1,23 @@
 # Changelog
 
+## v18.6.1 (2026-12-31)
+
+### Bug fixes
+
+- Update dependency langcodes to >=3.5.2 ([`05d84ad`](https://github.com/chemelli74/aioamazondevices/commit/05d84ad9b2412b53541ff22208fdc1334ebeb50a))
+
+
+### Build system
+
+- Keep devcontainer-lock.json up to date ([`ddc993e`](https://github.com/chemelli74/aioamazondevices/commit/ddc993e4608ad42e35666d6d5d93839619a26c22))
+- Add lower bounds to all dependencies ([`26a5171`](https://github.com/chemelli74/aioamazondevices/commit/26a51716b12c06527022c1eeeb5eb39739bd505e))
+
+
+### Documentation
+
+- Contrib-readme-action has updated readme ([`a5f4a07`](https://github.com/chemelli74/aioamazondevices/commit/a5f4a0717e67e05dafb785ba370173174cad8f9b))
+
+
 ## v18.6.0 (2026-12-25)
 
 ### Features
