@@ -27,7 +27,7 @@ dependencies = [
 "httpx[http2] (>=0.28.1)",
 "langcodes (>=3.5.1)",
 "meteorjson (>=3.13.0,<4)",
-"python-dateutil (<=3.0.0)",
+"python-dateutil (>=2.9.0.post0)",
 ]
 
 [project.urls]
