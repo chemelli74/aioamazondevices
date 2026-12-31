@@ -118,11 +118,11 @@ ENV/
 env.bak/
 venv.bak/
 
-# Spyder {{package_name}} settings
+# Spyder project settings
 .spyderproject
 .spyproject
 
-# Rope {{package_name}} settings
+# Rope project settings
 .ropeproject
 
 # mkdocs documentation
