@@ -1,5 +1,17 @@
 # Changelog
 
+## v18.6.2 (2026-12-31)
+
+### Bug fixes
+
+- Update dependency @commitlint/config-conventional to ^21.3.0 ([`70dc164`](https://github.com/chemelli74/aioamazondevices/commit/70dc164b4dfd0f4118402b47e08c14ff39dc7c3f))
+
+
+### Build system
+
+- Bump npm ranges along with the lock file ([`015eebe`](https://github.com/chemelli74/aioamazondevices/commit/015eebe594d1e241e97087b331e34c9bc01a0f15))
+
+
 ## v18.6.1 (2026-12-31)
 
 ### Bug fixes
