@@ -3,9 +3,10 @@
 
 """Notification module for Amazon devices."""
 
-from datetime import datetime, timedelta
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from http import HTTPMethod
-from typing import Any
+from typing import Any, cast
 
 from dateutil.parser import parse
 from dateutil.rrule import rrulestr
@@ -21,11 +22,12 @@ from aioamazondevices.const.schedules import (
     NOTIFICATION_TIMER,
     NOTIFICATIONS_SUPPORTED,
     RECURRING_PATTERNS,
+    TIMER_STATUS_RUNNING,
+    TIMER_STATUSES_ACTIVE,
     WEEKEND_EXCEPTIONS,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
-from aioamazondevices.structures import AmazonSchedule
+from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 from aioamazondevices.utils import _LOGGER
 
 
@@ -41,32 +43,59 @@ class AmazonNotificationHandler:
         self._session_state_data = session_state_data
         self._http_wrapper = http_wrapper
 
-    async def get_notifications(self) -> dict[str, dict[str, AmazonSchedule]] | None:
-        """Get all notifications."""
-        final_notifications: dict[str, dict[str, AmazonSchedule]] = {}
+    async def _fetch_notifications(self) -> list[dict[str, Any]]:
+        """Fetch the raw notifications list from the endpoint.
 
-        try:
-            _, raw_resp = await self._http_wrapper.session_request(
-                HTTPMethod.GET,
-                url=URL.joinpath(
-                    self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
-                ),
-                extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
-            )
-        except CannotRetrieveData:
-            _LOGGER.warning(
-                "Failed to obtain notification data.  Timers and alarms have not been updated"  # noqa: E501
-            )
-            return None
-
+        Raises CannotRetrieveData if the request fails, so the caller can skip
+        the update and keep the current notification and timer state.
+        """
+        _, raw_resp = await self._http_wrapper.session_request(
+            HTTPMethod.GET,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
+            ),
+            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+        )
         notifications = await self._http_wrapper.response_to_json(
             raw_resp, "notifications"
         )
+        return cast("list[dict[str, Any]]", notifications["notifications"])
 
-        for schedule in notifications["notifications"]:
-            schedule_type: str = schedule["type"]
-            schedule_device_type = schedule["deviceType"]
-            schedule_device_serial = schedule["deviceSerialNumber"]
+    async def get_notifications(
+        self,
+    ) -> tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]]:
+        """Get notification state from a single endpoint fetch.
+
+        Timers are a kind of notification, so both are parsed from the same
+        response and one request feeds both the notification and the timer
+        state. The first map keeps the next active alarm, reminder or timer of
+        each type per device; the second lists every running and paused timer
+        per device, so consumers can show the full timer list.
+
+        Raises CannotRetrieveData if the fetch fails.
+        """
+        schedules = await self._fetch_notifications()
+        return self._parse_notifications(schedules), self._parse_timers(schedules)
+
+    def _parse_notifications(
+        self, schedules: list[dict[str, Any]]
+    ) -> dict[str, dict[str, AmazonSchedule]]:
+        """Keep the next active notification of each type, per device."""
+        final_notifications: dict[str, dict[str, AmazonSchedule]] = {}
+
+        for schedule in schedules:
+            schedule_type = schedule.get("type")
+            schedule_device_type = schedule.get("deviceType")
+            schedule_device_serial = schedule.get("deviceSerialNumber")
+            # a record missing its type or deviceType, or whose serial is not a
+            # string (which would raise when used as a device key below), would
+            # otherwise withhold the whole response; skip just that record
+            if (
+                not isinstance(schedule_type, str)
+                or not isinstance(schedule_device_type, str)
+                or not isinstance(schedule_device_serial, str)
+            ):
+                continue
 
             if schedule_device_type in DEVICE_TYPES_TO_IGNORE:
                 continue
@@ -84,7 +113,11 @@ class AmazonNotificationHandler:
                 schedule_type = NOTIFICATION_ALARM
                 schedule["type"] = NOTIFICATION_ALARM
             label_desc = schedule_type.lower() + "Label"
-            if (schedule_status := schedule["status"]) == "ON" and (
+            # enforce label is a string
+            schedule_label = schedule.get(label_desc)
+            if not isinstance(schedule_label, str):
+                schedule_label = ""
+            if (schedule_status := schedule.get("status")) == "ON" and (
                 next_occurrence := self._parse_next_occurrence(schedule)
             ):
                 schedule_notification_list = final_notifications.get(
@@ -109,7 +142,7 @@ class AmazonNotificationHandler:
                                     schedule_type: AmazonSchedule(
                                         type=schedule_type,
                                         status=schedule_status,
-                                        label=schedule[label_desc],
+                                        label=schedule_label,
                                         next_occurrence=next_occurrence,
                                     ),
                                 }
@@ -118,6 +151,97 @@ class AmazonNotificationHandler:
                     )
 
         return final_notifications
+
+    def _parse_timers(
+        self, schedules: list[dict[str, Any]]
+    ) -> dict[str, list[AmazonTimer]]:
+        """Return every running and paused timer, keyed by device serial.
+
+        Timers share the one notifications response with alarms and reminders,
+        so a record missing the fields we need is skipped rather than failing
+        the whole parse and dropping that shared data.
+        """
+        timers: dict[str, list[AmazonTimer]] = defaultdict(list)
+        for schedule in schedules:
+            serial = schedule.get("deviceSerialNumber")
+            if (
+                not isinstance(serial, str)
+                or schedule.get("type") != NOTIFICATION_TIMER
+                or not isinstance(device_type := schedule.get("deviceType"), str)
+                or device_type in DEVICE_TYPES_TO_IGNORE
+                or schedule.get("status") not in TIMER_STATUSES_ACTIVE
+            ):
+                continue
+
+            if (timer := self._parse_timer(schedule)) is not None:
+                timers[serial].append(timer)
+
+        # deterministic order: oldest timer first
+        return {
+            serial: sorted(device_timers, key=lambda timer: timer.created_at)
+            for serial, device_timers in timers.items()
+        }
+
+    def _skip_timer(self, schedule: dict[str, Any]) -> None:
+        """Log a timer record that cannot be parsed; returns None to skip it."""
+        # log a malformed id by type only: it bypasses the JSON logger's
+        # redaction, so a non-string value (e.g. an object) is never formatted
+        timer_id = schedule.get("id")
+        _LOGGER.debug(
+            "Skipping timer with missing or invalid fields on device %s: %s",
+            schedule.get("deviceSerialNumber"),
+            timer_id if isinstance(timer_id, str) else type(timer_id).__name__,
+        )
+
+    def _parse_timer(self, schedule: dict[str, Any]) -> AmazonTimer | None:
+        """Build one active timer, or None if its record cannot be read.
+
+        A running or paused timer is expected to carry an id, a creation date,
+        an original duration and either a trigger or remaining time. A record
+        that is missing or has an invalid value for any of these is logged and
+        skipped so the rest of the response is still delivered.
+        """
+        finishes_at: datetime | None = None
+        remaining_duration: int | None = None
+        # a null or non-string id is as unusable as a missing field below, and
+        # would also give AmazonTimer an invalid key
+        timer_id = schedule.get("id")
+        if not isinstance(timer_id, str):
+            self._skip_timer(schedule)
+            return None
+        # only the field reads and timestamp conversions can fail; build the
+        # timer below, outside the guard
+        try:
+            status = schedule["status"]
+            original_duration = round(schedule["originalDurationInMillis"] / 1000)
+            # astimezone() per timestamp, so the offset (incl. DST) is the one
+            # in effect at that instant, not today's.
+            created_at = datetime.fromtimestamp(
+                schedule["createdDate"] / 1000, tz=UTC
+            ).astimezone()
+            if status == TIMER_STATUS_RUNNING:
+                finishes_at = datetime.fromtimestamp(
+                    schedule["triggerTime"] / 1000, tz=UTC
+                ).astimezone()
+            else:  # the only other active status is PAUSED
+                remaining_duration = round(schedule["remainingTime"] / 1000)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            # OverflowError/OSError: datetime.fromtimestamp rejects a timestamp
+            # outside the platform range, so skip it like any invalid value.
+            self._skip_timer(schedule)
+            return None
+
+        # enforce label is a string
+        label = schedule.get("timerLabel")
+        return AmazonTimer(
+            id=timer_id,
+            status=status,
+            label=label if isinstance(label, str) else "",
+            original_duration=original_duration,
+            created_at=created_at,
+            finishes_at=finishes_at,
+            remaining_duration=remaining_duration,
+        )
 
     def _parse_next_occurrence(
         self,
@@ -190,9 +314,24 @@ class AmazonNotificationHandler:
 
         elif schedule["type"] == NOTIFICATION_TIMER:
             # API returns triggerTime in milliseconds since epoch
-            timestamp = datetime.fromtimestamp(
-                schedule["triggerTime"] / 1000, tz=tzinfo
-            )
+            try:
+                timestamp = datetime.fromtimestamp(
+                    schedule["triggerTime"] / 1000, tz=tzinfo
+                )
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                # Skip only this timer on a bad triggerTime (as _parse_timer
+                # does), so one bad record does not abort the whole parse.
+                # Log a malformed id by type only, as _skip_timer does: it
+                # bypasses the JSON logger's redaction, so a non-string value
+                # (e.g. a nested object) is never formatted into the log.
+                timer_id = schedule.get("id")
+                _LOGGER.debug(
+                    "Skipping timer with missing or invalid triggerTime "
+                    "on device %s: %s",
+                    schedule.get("deviceSerialNumber"),
+                    timer_id if isinstance(timer_id, str) else type(timer_id).__name__,
+                )
+                return None
 
         elif schedule["type"] == NOTIFICATION_REMINDER:
             # API returns alarmTime in milliseconds since epoch
