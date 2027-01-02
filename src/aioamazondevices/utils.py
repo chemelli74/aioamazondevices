@@ -48,6 +48,7 @@ TO_REDACT = {
     "otpCode",
     "password",
     "postalCode",
+    "private_code",
     "refresh_token",
     "secureSessionToken",
     "source_token",

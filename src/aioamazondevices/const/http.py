@@ -38,10 +38,16 @@ REQUEST_AGENT = {
 REFRESH_ACCESS_TOKEN = "access_token"  # noqa: S105
 REFRESH_AUTH_COOKIES = "auth_cookies"
 
+CODEPAIR_DURATION = 600
+CODEPAIR_LENGTH = 5
+CODEPAIR_DEFAULT_POLLING_INTERVAL = 5
+
 URI_BEHAVIORS_AUTOMATIONS = "api/behaviors/v2/automations"
 URI_BEHAVIORS_PREVIEW = "api/behaviors/preview"
 URI_CAPABILITIES = "v1/devices/@self/capabilities"
+URI_CODE = "code"
 URI_COMM_PREFERENCES = "devicesTypes/{device_type}/deviceId/{serial_number}/preferences"
+URI_CREATE_CODEPAIR = "auth/create/codepair"
 URI_DEVICE_VOLUMES = "api/devices/deviceType/dsn/audio/v1/allDeviceVolumes"
 URI_DEVICES = "api/devices-v2/device"
 URI_DND_STATUS_ALL = "api/dnd/device-status-list"

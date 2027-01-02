@@ -26,6 +26,10 @@ class CannotRetrieveData(AmazonError):
     """Exception raised when data retrieval fails."""
 
 
+class TemporarilyUnavailable(CannotRetrieveData):
+    """Exception raised when Amazon still returns a retryable error after retries."""
+
+
 class NoOnlineDevicesError(AmazonError):
     """Exception raised when no online devices are found."""
 
