@@ -19,7 +19,7 @@ from aioamazondevices.const.http import (
     URI_HISTORY_DATA,
     URI_HISTORY_FRONTEND,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotAuthenticate, CannotRetrieveData
 from aioamazondevices.implementation import history as history_module
 from aioamazondevices.implementation.history import AmazonHistoryHandler
 from aioamazondevices.structures import AmazonVocalRecord
@@ -262,6 +262,22 @@ async def test_vocal_history_request_warns_on_refresh_failure(
     await history_api._history_handler._vocal_history_json()
 
     assert "Access token refresh failed" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_vocal_history_request_forbidden(
+    history_api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused history request is a data error, not a login failure."""
+    monkeypatch.setattr(
+        history_api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotAuthenticate("Forbidden")),
+    )
+    history_api._history_handler._csrf_a2z_refresh_time = datetime.now(UTC)
+
+    with pytest.raises(CannotRetrieveData, match="Vocal history request refused"):
+        await history_api._history_handler._vocal_history_json()
 
 
 @pytest.mark.anyio

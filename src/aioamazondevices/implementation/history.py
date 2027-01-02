@@ -17,7 +17,7 @@ from aioamazondevices.const.http import (
     URI_HISTORY_DATA,
     URI_HISTORY_FRONTEND,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotAuthenticate, CannotRetrieveData
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import AmazonVocalRecord
 from aioamazondevices.utils import _LOGGER
@@ -63,16 +63,21 @@ class AmazonHistoryHandler:
         }
         url = URL.joinpath(self._session_state_data.retail_site_url, URI_HISTORY_DATA)
         url = url.with_query(query_string)
-        _, raw_res = await self._http_wrapper.session_request(
-            method=HTTPMethod.POST,
-            url=url,
-            input_data={"previousRequestToken": None},
-            json_data=True,
-            extended_headers={
-                "Authorization": f"Bearer {access_token}",
-                CSRF_A2Z: self._csrf_a2z_token,
-            },
-        )
+        try:
+            _, raw_res = await self._http_wrapper.session_request(
+                method=HTTPMethod.POST,
+                url=url,
+                input_data={"previousRequestToken": None},
+                json_data=True,
+                extended_headers={
+                    "Authorization": f"Bearer {access_token}",
+                    CSRF_A2Z: self._csrf_a2z_token,
+                },
+            )
+        except CannotAuthenticate as exc:
+            # Amazon can refuse the voice history for an account (HTTP 403)
+            # while every other request works, so this is not a login failure
+            raise CannotRetrieveData(f"Vocal history request refused: {exc}") from exc
         history = await self._http_wrapper.response_to_json(raw_res, "history")
         _LOGGER.debug("Vocal history data: %s", history)
         return history
