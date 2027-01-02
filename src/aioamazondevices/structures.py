@@ -168,6 +168,7 @@ class AmazonMediaState:
     media_position_updated_at: datetime | None
     media_provider: str | None
     media_provider_url: str | None
+    media_id: str | None = None
 
 
 @dataclass

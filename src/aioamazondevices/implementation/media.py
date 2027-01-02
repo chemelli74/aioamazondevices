@@ -170,6 +170,7 @@ class AmazonMediaHandler:
             media_position_updated_at=datetime.now(UTC),
             media_provider=provider.get("providerName"),
             media_provider_url=provider.get("providerLogo", {}).get("url"),
+            media_id=now_playing.get("mediaId"),
         )
 
     @classmethod
