@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
 from http import HTTPMethod
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from yarl import URL
@@ -15,9 +15,9 @@ from yarl import URL
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.devices import DEVICE_TYPES_TO_IGNORE
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NOTIFICATIONS
-from aioamazondevices.exceptions import CannotRetrieveData
+from aioamazondevices.exceptions import CannotRetrieveData, InvalidInputError
 from aioamazondevices.implementation import notification
-from aioamazondevices.structures import AmazonSchedule
+from aioamazondevices.structures import AmazonPerson, AmazonSchedule
 
 from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 
@@ -25,6 +25,11 @@ from .const import TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
 NOW_MS = int(NOW.timestamp() * 1000)
 HOUR_MS = 3_600_000
+
+TEST_ITEM_ID = "item-1"
+TEST_TASK_ID = "task-1"
+ADULT = AmazonPerson("amzn1.account.ADULT", "amzn1.actor.person.did.ADULT")
+CHILD = AmazonPerson("amzn1.account.CHILD", "amzn1.actor.person.did.CHILD")
 
 
 class FrozenDatetime(datetime):
@@ -89,6 +94,34 @@ def _timer(
         device_type=device_type,
         triggerTime=NOW_MS + offset_ms,
     )
+
+
+def _profile(person: AmazonPerson) -> dict[str, Any]:
+    """Build a personProfile as stored by the Alexa app."""
+    return {
+        "firstName": None,
+        "lastName": None,
+        "personId": person.account_id,
+        "personIdV2": person.person_id,
+        "speakerId": None,
+    }
+
+
+def _task(
+    profile: dict[str, Any] | None = None, *, item_id: str = TEST_ITEM_ID
+) -> dict[str, Any]:
+    """Build a to-do task as returned by the notifications API."""
+    return {
+        "type": "Task",
+        "id": TEST_TASK_ID,
+        "notificationIndex": item_id,
+        "deviceType": None,
+        "deviceSerialNumber": None,
+        "status": "ON",
+        "assigner": None,
+        "personProfile": profile,
+        "taskMetadata": {"note": "Keep me", "dueDate": None},
+    }
 
 
 @pytest.mark.anyio
@@ -341,3 +374,137 @@ async def test_get_notifications_keeps_next_of_each_type(
             "Reminder": AmazonSchedule("Reminder", "ON", "", _at(28, 13)),
         },
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        pytest.param(_profile(ADULT), ADULT, id="assigned"),
+        pytest.param(None, None, id="everyone"),
+        pytest.param(
+            _profile(ADULT) | {"personId": "amzn1.actor.person.oid.ADULT"},
+            None,
+            id="shown-as-everyone-without-account-id",
+        ),
+        pytest.param(
+            _profile(ADULT) | {"personIdV2": None}, None, id="incomplete-profile"
+        ),
+    ],
+)
+async def test_todo_assignees(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    profile: dict[str, Any] | None,
+    expected: AmazonPerson | None,
+) -> None:
+    """Task assignees are read from the notifications, tasks are not schedules."""
+    mock_json_response({"notifications": [_task(profile)]})
+
+    assert await api._notification_handler.get_notifications() == {}
+    assert api.todo_assignees == {TEST_ITEM_ID: expected}
+
+
+@pytest.mark.anyio
+async def test_known_persons(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """Persons are learned from assignees and assigners, and then kept."""
+    reminder = _schedule(
+        "Reminder",
+        alarmTime=NOW_MS + HOUR_MS,
+        personProfile=_profile(CHILD),
+        assigner={
+            "person": {"id": ADULT.account_id, "idV2": ADULT.person_id},
+        },
+    )
+    mock_json_response({"notifications": [reminder]})
+    await api.sync_notifications()
+
+    assert api.known_persons == {ADULT, CHILD}
+    assert api.todo_assignees == {}
+
+    mock_json_response({"notifications": []})
+    await api.sync_notifications()
+
+    assert api.known_persons == {ADULT, CHILD}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("person", "expected_profile"),
+    [
+        pytest.param(CHILD, _profile(CHILD), id="person"),
+        pytest.param(None, None, id="everyone"),
+    ],
+)
+async def test_set_todo_list_item_assignee(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    person: AmazonPerson | None,
+    expected_profile: dict[str, Any] | None,
+) -> None:
+    """The current task is sent back with only the person changed."""
+    session_request = mock_json_response(
+        {"notifications": [_task(item_id="other"), _task(_profile(ADULT))]}
+    )
+
+    await api.set_todo_list_item_assignee(TEST_ITEM_ID, person)
+
+    url = URL.joinpath(api._session_state_data.alexa_website_url, URI_NOTIFICATIONS)
+    assert session_request.await_args_list == [
+        call(
+            HTTPMethod.GET,
+            url=url,
+            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+        ),
+        call(
+            method=HTTPMethod.PUT,
+            url=url / TEST_TASK_ID,
+            input_data=_task(expected_profile),
+            json_data=True,
+        ),
+    ]
+    assert api.todo_assignees == {"other": None, TEST_ITEM_ID: person}
+
+
+@pytest.mark.anyio
+async def test_set_todo_list_item_assignee_unknown_item(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """An item without a matching task is rejected and nothing is written."""
+    session_request = mock_json_response({"notifications": [_task()]})
+
+    with pytest.raises(InvalidInputError, match="missing"):
+        await api.set_todo_list_item_assignee("missing", ADULT)
+
+    session_request.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"notificationIndex": None}, id="no-item-id"),
+        pytest.param({"notificationIndex": ["item"]}, id="invalid-item-id"),
+        pytest.param({"personProfile": "unexpected"}, id="invalid-profile"),
+        pytest.param({"personProfile": {"personId": 1}}, id="invalid-person-id"),
+        pytest.param({"assigner": "unexpected"}, id="invalid-assigner"),
+        pytest.param({"assigner": {"person": "unexpected"}}, id="invalid-person"),
+    ],
+)
+async def test_unexpected_task_data_keeps_schedules(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    fields: dict[str, Any],
+) -> None:
+    """Task data that cannot be understood does not affect timers and alarms."""
+    mock_json_response(
+        {"notifications": [_task() | fields, _timer(HOUR_MS, label="tea")]}
+    )
+
+    assert await api._notification_handler.get_notifications() == {
+        TEST_SERIAL_1: {"Timer": AmazonSchedule("Timer", "ON", "tea", _at(28, 13))}
+    }
+    assert api.known_persons == set()
