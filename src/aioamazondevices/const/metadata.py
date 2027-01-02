@@ -24,6 +24,7 @@ ALEXA_INFO_SKILLS = [
 ]
 
 SEQUENCE_BATCH_DELAY = 0.3  # seconds
+VOLUME_BATCH_DELAY = 1.0  # seconds, longer window when a volume node is batched
 
 VOLUME_MAX = 100
 VOLUME_MIN = 0

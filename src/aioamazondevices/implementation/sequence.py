@@ -19,7 +19,11 @@ from aioamazondevices.const.http import (
     URI_BEHAVIORS_AUTOMATIONS,
     URI_BEHAVIORS_PREVIEW,
 )
-from aioamazondevices.const.metadata import ALEXA_INFO_SKILLS, SEQUENCE_BATCH_DELAY
+from aioamazondevices.const.metadata import (
+    ALEXA_INFO_SKILLS,
+    SEQUENCE_BATCH_DELAY,
+    VOLUME_BATCH_DELAY,
+)
 from aioamazondevices.exceptions import CannotConnect
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import (
@@ -58,12 +62,17 @@ class AmazonSequenceHandler:
         self._buffer: list[AmazonSequenceNode] = []
         self._lock = asyncio.Lock()
         self._batch_pending = False
+        self._batch_deadline = 0.0
         self._tasks: set[asyncio.Task[None]] = set()
 
     @property
     def routines(self) -> list[str]:
         """Return routines."""
         return list(self._routines.keys())
+
+    def _loop_time(self) -> float:
+        """Return the current event loop time (isolated so tests can control it)."""
+        return asyncio.get_running_loop().time()
 
     async def _post_sequences(self, sequences: list[AmazonSequenceNode]) -> None:
         """Send batched sequence operations to Amazon API.
@@ -299,17 +308,37 @@ class AmazonSequenceHandler:
             sequence: The sequence node to enqueue
 
         """
+        delay = (
+            VOLUME_BATCH_DELAY
+            if sequence.message_type == AmazonSequenceType.Volume
+            else SEQUENCE_BATCH_DELAY
+        )
+        deadline = self._loop_time() + delay
+
         async with self._lock:
             self._buffer.append(sequence)
             if not self._batch_pending:
                 self._batch_pending = True
+                self._batch_deadline = deadline
                 task = asyncio.create_task(self._process_batch())
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
+            else:
+                # extend the window from this node's arrival if it wants longer
+                self._batch_deadline = max(self._batch_deadline, deadline)
 
     async def _process_batch(self) -> None:
-        """Wait for batch delay, then send all accumulated operations."""
-        await asyncio.sleep(SEQUENCE_BATCH_DELAY)
+        """Wait until the batch deadline, then send all accumulated operations.
+
+        The deadline may be extended while waiting (for example when a volume
+        node is enqueued), so wait in a loop until it is reached.
+        """
+        while True:
+            async with self._lock:
+                remaining = self._batch_deadline - self._loop_time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(remaining)
 
         async with self._lock:
             nodes = self._buffer

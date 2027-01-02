@@ -384,6 +384,80 @@ async def test_send_message_batches_messages(
 
 @pytest.mark.anyio
 @pytest.mark.usefixtures("logged_in")
+@pytest.mark.parametrize(
+    ("message_type", "expected_delay"),
+    [
+        pytest.param(AmazonSequenceType.Speak, 1.0, id="speak"),
+        pytest.param(AmazonSequenceType.Volume, 5.0, id="volume"),
+    ],
+)
+async def test_batch_window_depends_on_message_type(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+    message_type: str,
+    expected_delay: float,
+) -> None:
+    """A volume node opens a longer batch window than other message types."""
+    monkeypatch.setattr(sequence, "SEQUENCE_BATCH_DELAY", 1.0)
+    monkeypatch.setattr(sequence, "VOLUME_BATCH_DELAY", 5.0)
+    handler = api._sequence_handler
+    monkeypatch.setattr(handler, "_post_sequences", AsyncMock())
+    # first call is the enqueue (t=100); later calls flush the batch
+    times = iter([100.0])
+
+    def loop_time() -> float:
+        return next(times, 1000.0)
+
+    monkeypatch.setattr(handler, "_loop_time", loop_time)
+
+    await handler.send_message(make_device(TEST_SERIAL_1), message_type, "20")
+    assert handler._batch_deadline == 100.0 + expected_delay
+
+    await _wait_for_batches(api)
+    assert handler._buffer == []
+    assert not handler._batch_pending
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
+async def test_volume_extends_window_from_its_arrival(
+    api: AmazonEchoApi,
+    make_device: Callable[..., AmazonDevice],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A volume node extends the window from when it arrives, not from the first."""
+    monkeypatch.setattr(sequence, "SEQUENCE_BATCH_DELAY", 1.0)
+    monkeypatch.setattr(sequence, "VOLUME_BATCH_DELAY", 5.0)
+    handler = api._sequence_handler
+    post_sequences = AsyncMock()
+    monkeypatch.setattr(handler, "_post_sequences", post_sequences)
+    device = make_device(TEST_SERIAL_1)
+    other = make_device(TEST_SERIAL_2)
+    # arrival times for the three enqueues; flushes read the exhausted default
+    times = iter([0.0, 1.0, 2.0])
+
+    def loop_time() -> float:
+        return next(times, 1000.0)
+
+    monkeypatch.setattr(handler, "_loop_time", loop_time)
+
+    await handler.send_message(device, AmazonSequenceType.Speak, "Hello")
+    await handler.send_message(device, AmazonSequenceType.Volume, "20")
+    await handler.send_message(other, AmazonSequenceType.Speak, "Hello")
+    # volume arrived at t=1, so the window runs to 1 + VOLUME_BATCH_DELAY, which
+    # outlasts both the first node (0 + 1) and the last node (2 + 1)
+    assert handler._batch_deadline == 1.0 + 5.0
+
+    await _wait_for_batches(api)
+    batches = [batch.args[0] for batch in post_sequences.await_args_list]
+    assert [[node.message_body for node in batch] for batch in batches] == [
+        ["Hello", "20", "Hello"]
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("logged_in")
 async def test_process_batch_logs_failure(
     api: AmazonEchoApi,
     make_device: Callable[..., AmazonDevice],
