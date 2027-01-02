@@ -75,6 +75,18 @@ The script accept command line arguments or a library_test.json config file:
 }
 ```
 
+## Optional smart-home change notifications
+
+Consumers that only need smart-home state invalidations can pass an asynchronous
+callback as the keyword-only argument `on_smart_home_change` to
+`start_http2_processing`. The callback receives an endpoint identifier for a
+valid smart-home change, or `None` when the push connection opens or reconnects.
+The consumer must fetch authoritative state itself and should debounce repeated
+invalidations. This mode does not dispatch the normal device, sensor, media or
+notification updates and does not perform their reconnect resync. Omitting the
+callback preserves the existing behavior. Stop HTTP/2 processing before changing
+the callback or mode.
+
 ## Known Issues & Limitations
 
 See [wiki](https://github.com/chemelli74/aioamazondevices/wiki/Known-Issues-and-Limitations)
