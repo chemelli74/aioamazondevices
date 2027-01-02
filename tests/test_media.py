@@ -416,6 +416,7 @@ async def test_sync_media_state_parses_now_playing(
     non_media_device = make_device(TEST_SERIAL_3)
     now_playing = {
         "playerState": "PLAYING",
+        "mediaId": "spotify:track:1",
         "mainArt": {"largeUrl": "https://example.com/art.jpg"},
         "infoText": {"title": "Song", "subText1": "Artist", "subText2": "Album"},
         "transport": {
@@ -477,6 +478,7 @@ async def test_sync_media_state_parses_now_playing(
         media_position_updated_at=None,
         media_provider="Amazon Music",
         media_provider_url="https://example.com/logo.png",
+        media_id="spotify:track:1",
     )
     assert (
         dataclasses.replace(media_states[TEST_SERIAL_2], media_position_updated_at=None)
