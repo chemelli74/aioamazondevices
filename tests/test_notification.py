@@ -1376,6 +1376,10 @@ async def test_resume_timer_twice_keeps_remaining(
     reconciles the cache to running with remainingTime cleared to 0, so the
     second must send the time still left rather than that 0, which would re-arm
     the timer with no time remaining.
+
+    The clock advances two minutes between the resumes, so the second send also
+    proves the time left is counted down from the reconciled deadline rather
+    than frozen: it sends six minutes, not the original eight.
     """
     session_request = mock_json_response({})
     monkeypatch.setattr(
@@ -1385,11 +1389,12 @@ async def test_resume_timer_twice_keeps_remaining(
     )
 
     await api._notification_handler.resume_timer(TIMER_ID)
+    monkeypatch.setattr(FrozenDatetime, "frozen", NOW + timedelta(minutes=2))
     await api._notification_handler.resume_timer(TIMER_ID)
 
     first, second = session_request.await_args_list
     assert first.kwargs["input_data"]["remainingTime"] == 8 * 60_000
-    assert second.kwargs["input_data"]["remainingTime"] == 8 * 60_000
+    assert second.kwargs["input_data"]["remainingTime"] == 6 * 60_000
 
 
 @pytest.mark.anyio
