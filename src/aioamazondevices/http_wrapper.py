@@ -277,8 +277,10 @@ class AmazonHttpWrapper:
 
         json_response = await self.response_to_json(raw_resp, data_type)
 
-        if data_type == REFRESH_ACCESS_TOKEN and (
-            new_token := json_response.get(REFRESH_ACCESS_TOKEN)
+        if (
+            data_type == REFRESH_ACCESS_TOKEN
+            and isinstance(new_token := json_response.get(REFRESH_ACCESS_TOKEN), str)
+            and new_token.strip()
         ):
             self._session_state_data.login_stored_data[REFRESH_ACCESS_TOKEN] = new_token
             return True, json_response

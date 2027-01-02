@@ -75,6 +75,13 @@ The script accept command line arguments or a library_test.json config file:
 }
 ```
 
+## Access-token refresh
+
+A successful access-token refresh must contain a non-blank string. A malformed
+response does not replace the previously stored access token. Capability
+registration requires a successful refresh with a usable token and otherwise
+raises `CannotRegisterDevice` before making the registration request.
+
 ## Known Issues & Limitations
 
 See [wiki](https://github.com/chemelli74/aioamazondevices/wiki/Known-Issues-and-Limitations)
