@@ -32,7 +32,7 @@ requires-dist = [
     { name = "httpx", extras = ["http2"], specifier = ">=0.28.1" },
     { name = "langcodes", specifier = ">=3.5.2" },
     { name = "meteorjson", specifier = ">=3.13.0,<4" },
-    { name = "python-dateutil", specifier = ">=2.9.0.post0" },
+    { name = "python-dateutil", specifier = ">=4.0.0" },
 ]
 
 [package.metadata.requires-dev]
