@@ -185,6 +185,7 @@ async def test_vocal_history_keeps_latest_record_per_device(
         pytest.param({"utteranceType": "ASR_TIMEOUT"}, id="asr-timeout"),
         pytest.param({"utteranceType": "DEVICE_ARBITRATION"}, id="arbitration"),
         pytest.param({"utteranceType": "NO_EXPRESSED_INTENT"}, id="no-intent"),
+        pytest.param({"utteranceType": "ROUTINES_3P"}, id="routines-3p"),
         pytest.param({"utteranceType": "WAKE_WORD_ONLY"}, id="wake-word-only"),
         pytest.param({"deviceInfo": None}, id="no-device"),
         pytest.param({"deviceInfo": []}, id="empty-device-list"),
@@ -208,6 +209,57 @@ async def test_vocal_history_skips_records(
     )
 
     assert await handler.get_vocal_history() == {}
+
+
+@pytest.mark.anyio
+async def test_vocal_history_routine_phrase(
+    handler: AmazonHistoryHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A routine started by voice keeps its phrase, not the later empty record."""
+    monkeypatch.setattr(
+        handler,
+        "_vocal_history_json",
+        AsyncMock(
+            return_value={
+                "alexaHistoryRecords": [
+                    _history_record(
+                        TEST_SERIAL_1,
+                        3,
+                        utteranceType="ROUTINES_3P",
+                        intent="Unknown",
+                        title="",
+                        subTitle="",
+                    ),
+                    _history_record(
+                        TEST_SERIAL_1,
+                        2,
+                        intent="InvokeRoutineIntent",
+                        title="good morning summary",
+                        subTitle="",
+                    ),
+                    _history_record(
+                        TEST_SERIAL_1,
+                        1,
+                        utteranceType="WAKE_WORD_ONLY",
+                        intent="Unknown",
+                        title="alexa",
+                        subTitle="",
+                    ),
+                ]
+            }
+        ),
+    )
+
+    assert await handler.get_vocal_history() == {
+        TEST_SERIAL_1: AmazonVocalRecord(
+            timestamp=2,
+            history_type="GENERAL",
+            intent="InvokeRoutineIntent",
+            title="good morning summary",
+            sub_title="",
+        )
+    }
 
 
 @pytest.mark.anyio

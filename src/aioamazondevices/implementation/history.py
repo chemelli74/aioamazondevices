@@ -95,9 +95,13 @@ class AmazonHistoryHandler:
                     "ASR_TIMEOUT",
                     "DEVICE_ARBITRATION",
                     "NO_EXPRESSED_INTENT",
+                    # empty record logged right after the InvokeRoutineIntent
+                    # record of a routine started by voice
+                    "ROUTINES_3P",
                     "WAKE_WORD_ONLY",
                 ]
-                # InvokeRoutineIntent, AddToListIntent are not linked to a device
+                # Some InvokeRoutineIntent, AddToListIntent records are not
+                # linked to a device
                 or device_info is None
             ):
                 continue
