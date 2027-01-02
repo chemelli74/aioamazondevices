@@ -1099,6 +1099,51 @@ class AmazonEchoApi:
         """Restart a device."""
         await self._device_handler.restart_device(device)
 
+    async def delete_timer(self, timer_id: str) -> None:
+        """Delete a timer, removing it from the device and the app.
+
+        Pass the ``id`` of an :class:`AmazonTimer` (from an ``on_timers_event``
+        update or :meth:`sync_notifications`). Takes the notification lock, so
+        it must not be awaited from a notification or timer subscriber (see
+        :meth:`sync_notifications`).
+        """
+        async with self._notification_lock:
+            await self._notification_handler.delete_timer(timer_id)
+
+    async def pause_timer(self, timer_id: str) -> None:
+        """Pause a running timer, keeping its remaining time.
+
+        Pass the ``id`` of a running :class:`AmazonTimer`. The paused state is
+        delivered on the next ``on_timers_event`` push. Takes the notification
+        lock, so it must not be awaited from a subscriber (see
+        :meth:`sync_notifications`).
+        """
+        async with self._notification_lock:
+            await self._notification_handler.pause_timer(timer_id)
+
+    async def resume_timer(self, timer_id: str) -> None:
+        """Resume a paused timer.
+
+        Pass the ``id`` of a paused :class:`AmazonTimer`. The resumed state is
+        delivered on the next ``on_timers_event`` push. Takes the notification
+        lock, so it must not be awaited from a subscriber (see
+        :meth:`sync_notifications`).
+        """
+        async with self._notification_lock:
+            await self._notification_handler.resume_timer(timer_id)
+
+    async def change_timer(self, timer_id: str, delta: timedelta) -> None:
+        """Lengthen (or, with a negative delta, shorten) a timer.
+
+        Pass the ``id`` of a running or paused :class:`AmazonTimer`. The new
+        duration is delivered on the next ``on_timers_event`` push. A
+        subtraction is floored at the one-second minimum. Takes the notification
+        lock, so it must not be awaited from a subscriber (see
+        :meth:`sync_notifications`).
+        """
+        async with self._notification_lock:
+            await self._notification_handler.change_timer(timer_id, delta)
+
     async def sync_notifications(self) -> None:
         """Sync notification state (alarms, reminders and timers) now.
 
